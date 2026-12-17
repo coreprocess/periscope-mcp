@@ -30,7 +30,6 @@ Writes cannot get through. Some source types never offer write operations at all
 **Non-goals**
 - Any form of write, migration or admin operation on sources.
 - Scheduled exports, data sync, dashboards.
-- Machine-to-machine access without a user (e.g. CI pipelines with app-only tokens).
 - Propagating the user's identity to the data sources (on-behalf-of). Periscope authorizes the user and talks to the sources with its own identity (see §7.4).
 
 ---
@@ -899,7 +898,7 @@ HTTP methods say whether a request writes only by convention, and an API may off
 
 ### 7.2 Authentication
 
-**No static API keys.** They cannot identify the user, they don't expire, and they end up in configs. Users always sign in with Microsoft Entra ID. Periscope supports two modes (`PERISCOPE_AUTH`):
+**No static API keys.** They cannot identify the user, they don't expire, and they end up in configs. Users always sign in with Microsoft Entra ID, and applications with their own Entra identity (`entra` mode only). Periscope supports two modes (`PERISCOPE_AUTH`):
 
 | Mode | Authorization server for MCP clients | Entra app registration | Use when |
 |---|---|---|---|
@@ -928,10 +927,11 @@ MCP clients send the MCP URL as the RFC 8707 `resource` parameter, as the MCP sp
   - `iss` = `https://login.microsoftonline.com/<tenant-id>/v2.0`, `ver` = `2.0`, `tid`
   - `aud` = **the app's client ID (GUID)**. With v2 tokens, `aud` is always the GUID, never the URL.
   - `exp`/`nbf`
-  - `scp` contains `Periscope.Access`
+  - `scp` contains `Periscope.Access`, or the token is an application's own (see below)
   - app roles in `roles`
   - optionally `azp` against an allowlist of known client IDs
-- **Audit.** Writes `oid`/`upn` into the audit log for every call.
+- **Applications.** An application may sign in as itself (client credentials, workload identity, a managed identity), so a service can use Periscope without a user's sign-in. It requests `<client ID>/.default` and needs the app role, which an administrator assigns to its service principal; scopes are what users delegate, so it has none. Such a token is recognised by `sub` = `oid`, an `azp` and no `scp`.
+- **Audit.** Writes `oid`/`upn` into the audit log for every call; for an application, its object ID and client ID.
 - **No OAuth token issuance.** In this mode Periscope never issues OAuth tokens. It only signs download URLs (§6.4).
 
 **Entra setup**, one app registration per deployment (e.g. with the `azuread` Terraform provider). The order and exactness matter:
