@@ -15,12 +15,17 @@ import type { CredentialState } from '../adapter.ts';
  *   database, or linked servers present): every user-defined function is blocked unless allowlisted, and
  *   views whose dependencies cannot be read are blocked too;
  * - views (transitively) depending on a blocked function, or on a linked server unless
- *   allowed, are blocked.
+ *   allowed, are blocked;
+ * - where the login may not read the dependencies (Microsoft Fabric denies the view to
+ *   everyone) and a function is blocked or a linked server is in reach, every function and
+ *   view is blocked unless allowlisted: nobody can tell which of them leads there.
  */
 export interface MssqlInventory {
     strict: boolean;
     reasons: string[];
     blocked: Set<string>;
+    /** The login may not read sys.sql_expression_dependencies. */
+    dependenciesUnreadable: boolean;
     readOnlyReplica: boolean;
     snapshotIsolation: boolean;
     credential: CredentialState;
@@ -60,6 +65,9 @@ SELECT
   + ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'DELETE'), 0)
   + ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'ALTER'), 0)
   + ISNULL(HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'CREATE TABLE'), 0) AS write_capabilities`;
+
+/** "The SELECT permission was denied on the object …" */
+const PERMISSION_DENIED = 229;
 
 const UNSAFE_DEFINITION = /\bEXEC(UTE)?\b|\bxp_|\bsp_OA|\bOPENROWSET\b|\bOPENQUERY\b|\bOPENDATASOURCE\b/i;
 const FUNCTION_TYPES = new Set(['FN', 'IF', 'TF', 'FS', 'FT', 'AF']);
@@ -112,7 +120,10 @@ export const loadMssqlInventory = async (
     const strict = reasons.length > 0;
 
     const modules = await query<ModuleRow>(MODULES);
-    const dependencies = await query<DependencyRow>(DEPENDENCIES);
+    const dependencies = await query<DependencyRow>(DEPENDENCIES).catch((error: unknown) => {
+        if ((error as { number?: number }).number === PERMISSION_DENIED) return undefined;
+        throw error;
+    });
     const byId = new Map(modules.map((m) => [m.id, m]));
     const blockedIds = new Set<number>();
 
@@ -129,8 +140,12 @@ export const loadMssqlInventory = async (
             blockedIds.add(module.id); // dependencies of an unreadable view cannot be checked
         }
     }
+    const linkedInReach = Boolean(capabilities?.linked) && !options.allowLinkedServers;
+    if (!dependencies && (blockedIds.size > 0 || linkedInReach)) {
+        for (const module of modules) if (!isAllowed(module)) blockedIds.add(module.id);
+    }
     const dependents = new Map<number, number[]>();
-    for (const dependency of dependencies) {
+    for (const dependency of dependencies ?? []) {
         if (dependency.referenced_server_name && !options.allowLinkedServers) {
             const module = byId.get(dependency.referencing_id);
             if (module && !isAllowed(module)) blockedIds.add(module.id);
@@ -174,6 +189,7 @@ export const loadMssqlInventory = async (
         strict,
         reasons,
         blocked,
+        dependenciesUnreadable: dependencies === undefined,
         readOnlyReplica,
         snapshotIsolation: capabilities?.snapshot_state === 1,
         credential,

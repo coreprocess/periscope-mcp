@@ -243,6 +243,7 @@ export class MssqlAdapter implements SourceAdapter {
                 strict: inventory.strict,
                 reasons: inventory.reasons,
                 blocked: inventory.blocked.size,
+                dependenciesUnreadable: inventory.dependenciesUnreadable,
             },
             'sql server routine inventory loaded'
         );
@@ -270,13 +271,22 @@ export class MssqlAdapter implements SourceAdapter {
                 ...(inventory?.strict
                     ? ['User-defined functions and views using them are blocked unless allowlisted (ALLOW_ROUTINES).']
                     : []),
+                ...(inventory?.dependenciesUnreadable && inventory.blocked.size > 0
+                    ? [
+                          'The login cannot read which object uses which, so every function and view is blocked unless allowlisted (ALLOW_ROUTINES). Read the tables.',
+                      ]
+                    : []),
             ],
             options: { explain: 'boolean: return the estimated plan (SET SHOWPLAN_TEXT) instead of rows' },
             params: 'object { name: value } for @name parameters',
             readOnlyLayers: [
                 'transaction that is always rolled back',
                 'strict lexer: single SELECT, no EXEC, no DDL/DML, no SELECT INTO, no NEXT VALUE FOR, no remote rowsets',
-                `routine inventory (${mode}): functions with EXEC, extended procedures, OLE Automation or CLR, and dependent views blocked`,
+                `routine inventory (${mode}): functions with EXEC, extended procedures, OLE Automation or CLR, and dependent views blocked${
+                    inventory?.dependenciesUnreadable
+                        ? '; dependencies are unreadable, so one blocked function or linked server blocks every function and view'
+                        : ''
+                }`,
                 ...(this.config.readIntent
                     ? [
                           `ApplicationIntent=ReadOnly${inventory?.readOnlyReplica ? ' (connected to a read-only replica)' : ''}`,
