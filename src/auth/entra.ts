@@ -62,6 +62,17 @@ export const claimsOf = (auth: AuthInfo | undefined): CallerClaims | undefined =
 };
 
 /**
+ * Whether an application signed in as itself (client credentials, a managed identity), without a user.
+ * Entra names the application as object and subject alike, and gives it no scope. A user's ID token has
+ * no scope either, but another subject and no `azp`.
+ */
+const isApplicationToken = (payload: JWTPayload): boolean =>
+    payload.scp === undefined &&
+    typeof payload.azp === 'string' &&
+    payload.sub === payload.oid &&
+    (payload.idtyp === undefined || payload.idtyp === 'app');
+
+/**
  * Validates Entra v2 access tokens: signature (JWKS), issuer, tenant, audience (the app's
  * client ID GUID; v2 tokens never carry the URL), expiry, scope and roles.
  */
@@ -86,11 +97,14 @@ export const createEntraVerifier = (auth: AuthConfig, endpoints: AuthEndpoints):
                 throw new OAuthError(OAuthErrorCode.InvalidToken, 'token from another tenant');
             }
             if (typeof payload.oid !== 'string') throw new OAuthError(OAuthErrorCode.InvalidToken, 'token without oid');
+            const isApplication = isApplicationToken(payload);
             const scopes = typeof payload.scp === 'string' ? payload.scp.split(' ').filter(Boolean) : [];
             const roles = Array.isArray(payload.roles) ? (payload.roles as string[]) : [];
             const claims: CallerClaims = {
                 oid: payload.oid,
-                name: (payload.preferred_username ?? payload.upn ?? payload.name) as string | undefined,
+                name: isApplication
+                    ? `application ${payload.azp}`
+                    : ((payload.preferred_username ?? payload.upn ?? payload.name) as string | undefined),
                 roles,
                 tenantId: payload.tid as string | undefined,
                 clientId: (payload.azp ?? payload.appid) as string | undefined,
@@ -99,7 +113,10 @@ export const createEntraVerifier = (auth: AuthConfig, endpoints: AuthEndpoints):
                 token,
                 clientId: claims.clientId ?? '',
                 // Entra puts the short scope name in `scp`; the requestable form is `<resource>/<name>`.
-                scopes: scopes.map((s) => (s.includes('/') ? s : `${endpoints.resource}/${s}`)),
+                // Scopes are what users delegate; an application's permission is its app role alone.
+                scopes: isApplication
+                    ? [endpoints.scope]
+                    : scopes.map((s) => (s.includes('/') ? s : `${endpoints.resource}/${s}`)),
                 ...(typeof payload.exp === 'number' ? { expiresAt: payload.exp } : {}),
                 extra: claims as unknown as Record<string, unknown>,
             };

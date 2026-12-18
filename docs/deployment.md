@@ -66,6 +66,8 @@ The module applies this configuration. If you configure Entra by hand, the order
    - `http://localhost` and `http://127.0.0.1` (mobile and desktop, for Claude Code)
 6. **Grant admin consent** for the scope.
 
+**Applications without a user.** A service that runs unattended can sign in as itself. Allow *Applications* as member type of the app role, and assign the role to the service's service principal or managed identity (module: `applications`). The service requests a token for `<client ID of the app registration>/.default` and sends it as bearer token; no scope is involved.
+
 Periscope validates the following claims:
 
 | Claim | Expected value |
@@ -73,7 +75,7 @@ Periscope validates the following claims:
 | `iss` | `https://login.microsoftonline.com/<tenant>/v2.0` |
 | `tid` | the configured tenant |
 | `aud` | the app's client ID (v2 tokens carry the GUID, not the URL) |
-| `scp` | contains `Periscope.Access` |
+| `scp` | contains `Periscope.Access`; absent in the token of an application, where `sub` equals `oid` |
 | `roles` | contains the required app role |
 
 ### Broker mode (`entra-broker`)

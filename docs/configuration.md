@@ -20,7 +20,7 @@ All configuration comes from environment variables. For local use, `--env-file <
 | `PERISCOPE_AUTH_ACCESS_TOKEN_TTL` | `PT1H` | `entra-broker`: access token lifetime; roles are re-read from Entra at every refresh |
 | `PERISCOPE_AUTH_SESSION_TTL` | `P30D` | `entra-broker`: refresh token lifetime, after which users sign in again |
 | `PERISCOPE_AUTH_REQUIRED_ROLE` | `Periscope.Reader` | The one app role: it grants access to every source, including downloads |
-| `PERISCOPE_AUTH_SCOPE` | `Periscope.Access` | `entra`: name of the delegated scope; clients request `<public url>/mcp/<scope>` |
+| `PERISCOPE_AUTH_SCOPE` | `Periscope.Access` | `entra`: name of the delegated scope; clients request `<public url>/mcp/<scope>`. Applications that sign in without a user need only the app role |
 | `PERISCOPE_AUTH_ISSUER` | `https://login.microsoftonline.com/<tenant>/v2.0` | Entra issuer; `entra-broker` reads its endpoints from the issuer's discovery document (override for sovereign clouds or tests) |
 | `PERISCOPE_AUTH_JWKS_URI` | `https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys` | Signing keys (override for sovereign clouds or tests) |
 | `PERISCOPE_AUTH_AUTHORIZATION_SERVER` | the issuer | `entra`: authorization server announced in the protected resource metadata |
@@ -36,7 +36,7 @@ All configuration comes from environment variables. For local use, `--env-file <
 | `PERISCOPE_READ_MAX_ROWS` | `500` | Maximum rows per `read_result` window |
 | `PERISCOPE_READ_MAX_BYTES` | `65536` | Maximum response size per window |
 | `PERISCOPE_READ_MAX_VALUE_CHARS` | `2000` | Longer values are truncated in windows (never in downloads) |
-| `PERISCOPE_MAX_CONCURRENT_QUERIES` | `4` | Running queries per user and replica |
+| `PERISCOPE_MAX_CONCURRENT_QUERIES` | `4` | Running queries per user and replica; an application that signs in as itself counts as one user |
 | `PERISCOPE_MAX_QUERY_DURATION` | `PT15M` | Default maximum query duration for sources |
 | `PERISCOPE_MAX_RESULT_BYTES` | `10737418240` | Default maximum stored result size for sources |
 | `PERISCOPE_AUDIT_LOG` | `stdout` (http), `stderr` (stdio) | `stdout`, `stderr` or a file path (JSON lines) |

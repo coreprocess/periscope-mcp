@@ -38,7 +38,7 @@ resource "azuread_application" "periscope" {
     value                = "Periscope.Reader"
     display_name         = "Periscope.Reader"
     description          = "Access to every source of this Periscope"
-    allowed_member_types = ["User"]
+    allowed_member_types = ["User", "Application"]
     enabled              = true
   }
 
@@ -61,6 +61,15 @@ resource "azuread_service_principal" "periscope" {
 
 resource "azuread_app_role_assignment" "readers" {
   for_each = toset(var.readers)
+
+  app_role_id         = random_uuid.reader.result
+  principal_object_id = each.value
+  resource_object_id  = azuread_service_principal.periscope.object_id
+}
+
+# Applications sign in as themselves, without a user: the app role is their only permission.
+resource "azuread_app_role_assignment" "applications" {
+  for_each = toset(var.applications)
 
   app_role_id         = random_uuid.reader.result
   principal_object_id = each.value

@@ -130,6 +130,12 @@ variable "readers" {
   default     = []
 }
 
+variable "applications" {
+  description = "Object IDs of service principals (applications or managed identities) that get the app role Periscope.Reader and sign in without a user."
+  type        = list(string)
+  default     = []
+}
+
 variable "create_connector_secret" {
   description = "Create a client secret for the claude.ai custom connector (confidential client)."
   type        = bool

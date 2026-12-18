@@ -172,6 +172,31 @@ describe('end to end (http + entra auth, stdio)', () => {
         assert.equal((await fetch(`${base}/mcp`)).status, 405);
     });
 
+    it('lets an application in by its app role, and takes no other token without a scope', async () => {
+        const status = async (claims: Record<string, unknown>): Promise<number> => {
+            const response = await fetch(`${base}/mcp`, {
+                method: 'POST',
+                headers: {
+                    authorization: `Bearer ${await mint({ scp: undefined, preferred_username: undefined, ...claims })}`,
+                    'content-type': 'application/json',
+                    accept: 'application/json, text/event-stream',
+                },
+                body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+            });
+            await response.body?.cancel();
+            return response.status;
+        };
+        const application = { oid: 'app-1', sub: 'app-1', azp: 'client-1' };
+        assert.equal(await status(application), 200);
+        assert.equal(await status({ ...application, idtyp: 'app' }), 200);
+        assert.equal(await status({ ...application, roles: undefined }), 403);
+        assert.equal(await status({ ...application, idtyp: 'user' }), 403);
+        // a user's ID token has the same audience and roles
+        assert.equal(await status({ sub: 'pairwise-1', name: 'Ada' }), 403);
+        assert.equal(await status({ ...application, sub: 'pairwise-1' }), 403);
+        assert.equal(await status({ ...application, scp: 'Other.Scope' }), 403);
+    });
+
     it('runs the full flow: list, describe, query, get_result, read_result, download', async () => {
         const client = await connect(await mint());
         const tools = await client.listTools();
