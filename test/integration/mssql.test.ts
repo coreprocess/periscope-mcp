@@ -14,6 +14,8 @@ const SA_PASSWORD = 'Periscope-Test-1';
 
 const SERVER_SETUP = [
     'CREATE DATABASE app',
+    'CREATE DATABASE bare',
+    "CREATE LOGIN blind WITH PASSWORD = 'Blind-Test-1', CHECK_POLICY = OFF",
     "CREATE LOGIN writer WITH PASSWORD = 'Writer-Test-1', CHECK_POLICY = OFF",
     "CREATE LOGIN reader WITH PASSWORD = 'Reader-Test-1', CHECK_POLICY = OFF",
     "CREATE LOGIN semi WITH PASSWORD = 'Semi;colon-1', CHECK_POLICY = OFF",
@@ -50,6 +52,21 @@ const DATABASE_SETUP = [
     'CREATE VIEW dbo.v_xp AS SELECT dbo.f_xp() AS x',
     'CREATE VIEW dbo.v_indirect AS SELECT dbo.f_wrap() AS x',
     'CREATE VIEW dbo.v_plain AS SELECT dbo.f_plain() AS x',
+];
+
+// A login that may not read the dependencies, as on Microsoft Fabric
+const BLIND_USER = [
+    'CREATE USER blind FOR LOGIN blind',
+    'ALTER ROLE db_datareader ADD MEMBER blind',
+    'GRANT VIEW DEFINITION TO blind',
+    'DENY SELECT ON sys.sql_expression_dependencies TO blind',
+];
+
+// A database without anything a view could reach
+const BARE_SETUP = [
+    'CREATE TABLE dbo.items (id int PRIMARY KEY)',
+    'CREATE FUNCTION dbo.f_double(@i int) RETURNS int AS BEGIN RETURN @i * 2 END',
+    'CREATE VIEW dbo.v_items AS SELECT id, dbo.f_double(id) AS twice FROM dbo.items',
 ];
 
 const ATTACKS = [
@@ -101,7 +118,12 @@ describe('mssql source', () => {
     let harness: ResultHarness;
     const adapters = new Map<string, MssqlAdapter>();
 
-    const makeAdapter = async (user: string, password: string, allowRoutines: string[] = []): Promise<MssqlAdapter> => {
+    const makeAdapter = async (
+        user: string,
+        password: string,
+        allowRoutines: string[] = [],
+        database = 'app'
+    ): Promise<MssqlAdapter> => {
         const config: MssqlSourceConfig = {
             index: 0,
             type: 'mssql',
@@ -112,7 +134,7 @@ describe('mssql source', () => {
             connectionString: undefined,
             host: server,
             port,
-            database: 'app',
+            database,
             user,
             password,
             azureAuth: false,
@@ -124,7 +146,7 @@ describe('mssql source', () => {
         };
         const adapter = new MssqlAdapter(config);
         await adapter.init(nullLoggers().log);
-        adapters.set(`${user}:${allowRoutines.join(',')}`, adapter);
+        adapters.set(`${user}:${allowRoutines.join(',')}${database === 'app' ? '' : `@${database}`}`, adapter);
         return adapter;
     };
 
@@ -158,7 +180,10 @@ describe('mssql source', () => {
         for (const statement of SERVER_SETUP) await master.request().batch(statement);
         await master.close();
         admin = await connect('app');
-        for (const statement of DATABASE_SETUP) await admin.request().batch(statement);
+        for (const statement of [...DATABASE_SETUP, ...BLIND_USER]) await admin.request().batch(statement);
+        const bare = await connect('bare');
+        for (const statement of [...BARE_SETUP, ...BLIND_USER]) await bare.request().batch(statement);
+        await bare.close();
         checksum = async () => {
             const result = await admin.request().query(
                 `SELECT (SELECT COUNT(*) FROM dbo.orders) AS orders, (SELECT COUNT(*) FROM dbo.audit_log) AS audit,
@@ -201,6 +226,32 @@ describe('mssql source', () => {
         await reviewed.validate('SELECT * FROM dbo.v_plain', {}, {});
         const reader = await makeAdapter('reader', 'Reader-Test-1');
         assert.equal(reader.info().credential, 'read-only verified');
+    });
+
+    it('blocks every function and view when it cannot read the dependencies and one function is blocked', async () => {
+        const blind = await makeAdapter('blind', 'Blind-Test-1');
+        assert.match(blind.info().readOnlyLayers.join(' '), /dependencies are unreadable/);
+        await blind.validate('SELECT COUNT(*) FROM dbo.orders', {}, {});
+        // f_wrap and v_indirect reach f_xp, which only the dependencies would show
+        for (const statement of [
+            'SELECT dbo.f_xp()',
+            'SELECT dbo.f_wrap()',
+            'SELECT * FROM dbo.v_indirect',
+            'SELECT dbo.f_plain()',
+            'SELECT * FROM dbo.v_plain',
+        ]) {
+            await assert.rejects(blind.validate(statement, {}, {}), QueryRejectedError, statement);
+        }
+        const reviewed = await makeAdapter('blind', 'Blind-Test-1', ['dbo.f_plain', 'dbo.v_plain']);
+        await reviewed.validate('SELECT * FROM dbo.v_plain', {}, {});
+        await assert.rejects(reviewed.validate('SELECT * FROM dbo.v_indirect', {}, {}), QueryRejectedError);
+    });
+
+    it('leaves functions and views open without the dependencies where nothing is blocked', async () => {
+        const blind = await makeAdapter('blind', 'Blind-Test-1', [], 'bare');
+        assert.match(blind.info().readOnlyLayers.join(' '), /dependencies are unreadable/);
+        await blind.validate('SELECT * FROM dbo.v_items', {}, {});
+        await blind.validate('SELECT dbo.f_double(2)', {}, {});
     });
 
     it('rolls back writes at the engine when the guard is bypassed', async () => {
