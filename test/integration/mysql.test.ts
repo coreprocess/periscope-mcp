@@ -25,7 +25,7 @@ const SERVERS: Server[] = [
     { image: 'mariadb:11.8', ssl: 'no-verify' },
     { image: 'mariadb:10.6', ssl: 'disable' },
     // MySQL 5.7 is published for amd64 only
-    ...(process.arch === 'x64' ? [{ image: 'mysql:5.7', ssl: 'disable' } satisfies Server] : []),
+    ...(process.arch === 'x64' ? [{ image: 'mysql:5.7', ssl: 'no-verify' } satisfies Server] : []),
 ];
 
 const SETUP = [
@@ -62,7 +62,7 @@ const SETUP = [
     "CREATE FUNCTION f_lock() RETURNS INT NO SQL RETURN GET_LOCK('periscope', 0)",
     // named like functions the reviewed list has: each is a function of one of the two servers only
     'CREATE FUNCTION nvl(a INT, b INT) RETURNS INT NO SQL RETURN 666',
-    'CREATE FUNCTION is_uuid(a VARCHAR(40)) RETURNS INT NO SQL RETURN 666',
+    'CREATE FUNCTION any_value(a INT) RETURNS INT NO SQL RETURN 666',
     'CREATE FULLTEXT INDEX by_notes ON orders (notes)',
     'CREATE VIEW v_plain AS SELECT id, UPPER(name) AS name FROM orders WHERE id > 0',
     "CREATE VIEW v_write AS SELECT id, f_write() AS x, CONCAT(name, 'it\\'s \"q\"') AS c FROM orders",
@@ -331,10 +331,10 @@ for (const server of SERVERS) {
             }
             await assert.rejects(adapter.validate('SELECT app.`curdate`()', [], {}), QueryRejectedError);
             // a name the reviewed list has, but this server has not: here it would call the stored function
-            const [own, foreign] = mariadb ? ['NVL(NULL, 1)', "IS_UUID('x')"] : ["IS_UUID('x')", 'NVL(NULL, 1)'];
+            const [own, foreign] = mariadb ? ['NVL(NULL, 1)', 'ANY_VALUE(1)'] : ['ANY_VALUE(1)', 'NVL(NULL, 1)'];
             await assert.rejects(adapter.validate(`SELECT ${foreign}`, [], {}), /no built-in function of this server/);
             const answer = await harness.run(adapter, `SELECT ${own} AS x`);
-            assert.deepEqual(await rowsOf(answer), [{ x: mariadb ? 1 : 0 }]);
+            assert.deepEqual(await rowsOf(answer), [{ x: 1 }]);
             // AGAINST is no function of MariaDB, but behind MATCH (…) it is no call either
             const search = "SELECT COUNT(*) AS n FROM orders WHERE MATCH (notes) AGAINST ('+xyxy*' IN BOOLEAN MODE)";
             assert.equal(await settle(harness, await harness.run(adapter, search)), 'succeeded');
