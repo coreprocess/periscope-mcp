@@ -1,6 +1,6 @@
 import type pg from 'pg';
 import type { CredentialState } from '../adapter.ts';
-import { collectReferences, isDeniedFunction } from './guard.ts';
+import { collectReferences, GUARDED_SCHEMAS, isClosedRelation, isDeniedFunction, SECRET_SCHEMAS } from './guard.ts';
 
 /**
  * Startup inventory for Postgres (concept §7.1 B3).
@@ -12,14 +12,20 @@ import { collectReferences, isDeniedFunction } from './guard.ts';
  * - normal mode: only functions denied by name, plus every view that depends on them;
  * - strict mode (any such capability is executable by the role): every user-defined
  *   function is blocked unless allowlisted, plus every view that depends on one.
+ *
+ * The inventory also serves the closed system relations (concept §7.6): it reads which relations the guarded
+ * schemas have, so that a bare name can be told from a table of the user's, blocks the functions of the schemas
+ * that keep secrets under their bare names, and blocks every view that reads a closed relation.
  */
 export interface PostgresInventory {
     strict: boolean;
     dangerousCapabilities: string[];
-    /** Lowercased function names (bare and schema-qualified) that must not be called. */
-    blockedFunctions: Set<string>;
-    /** Lowercased relation names (bare and schema-qualified) that must not be read. */
+    /** Lowercased function names (bare and schema-qualified) that must not be called, each with the reason. */
+    blockedFunctions: Map<string, string>;
+    /** Lowercased names (bare and schema-qualified) of the views that must not be read. */
     blockedRelations: Set<string>;
+    /** Lowercased `schema.name` of every relation in the guarded schemas (`GUARDED_SCHEMAS`). */
+    guardedRelations: Set<string>;
     credential: CredentialState;
     credentialNote: string;
 }
@@ -50,6 +56,17 @@ FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('v', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
   AND has_table_privilege(c.oid, 'SELECT')`;
 
+/** Relations of the guarded schemas that a query could read; indexes and composite types are none. */
+const GUARDED_RELATIONS = `
+SELECT n.nspname AS schema, c.relname AS name
+FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = ANY($1) AND c.relkind NOT IN ('i', 'I', 'c')`;
+
+const SECRET_FUNCTIONS = `
+SELECT n.nspname AS schema, p.proname AS name
+FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = ANY($1)`;
+
 const POSTURE = `
 SELECT r.rolsuper AS superuser,
   EXISTS (
@@ -62,25 +79,31 @@ SELECT r.rolsuper AS superuser,
   has_database_privilege(current_database(), 'CREATE') AS can_create
 FROM pg_roles r WHERE r.rolname = current_user`;
 
-const addNames = (target: Set<string>, schema: string, name: string): void => {
-    target.add(name.toLowerCase());
-    target.add(`${schema}.${name}`.toLowerCase());
-};
+const namesOf = (schema: string, name: string): string[] => [name.toLowerCase(), `${schema}.${name}`.toLowerCase()];
+
+const MAY_WRITE = 'it may write through another connection; allowlist it with ALLOW_ROUTINES after review';
+const KEEPS_SECRETS = 'its schema keeps secrets of an extension';
 
 export const loadInventory = async (client: pg.ClientBase, allowRoutines: string[]): Promise<PostgresInventory> => {
     const allowed = new Set(allowRoutines.map((r) => r.toLowerCase()));
     const dangerous = (await client.query<{ name: string }>(DANGEROUS_CAPABILITIES)).rows.map((r) => r.name);
     const strict = dangerous.length > 0;
 
-    const blockedFunctions = new Set<string>();
+    const blockedFunctions = new Map<string, string>();
     if (strict) {
         const functions = await client.query<{ oid: string; schema: string; name: string }>(USER_FUNCTIONS);
         for (const f of functions.rows) {
             const qualified = `${f.schema}.${f.name}`.toLowerCase();
             if (allowed.has(qualified) || allowed.has(f.name.toLowerCase())) continue;
-            addNames(blockedFunctions, f.schema, f.name);
+            for (const name of namesOf(f.schema, f.name)) blockedFunctions.set(name, MAY_WRITE);
         }
     }
+    const secretFunctions = await client.query<{ schema: string; name: string }>(SECRET_FUNCTIONS, [SECRET_SCHEMAS]);
+    for (const f of secretFunctions.rows) {
+        for (const name of namesOf(f.schema, f.name)) blockedFunctions.set(name, KEEPS_SECRETS);
+    }
+    const guarded = await client.query<{ schema: string; name: string }>(GUARDED_RELATIONS, [GUARDED_SCHEMAS]);
+    const guardedRelations = new Set(guarded.rows.map((r) => `${r.schema}.${r.name}`.toLowerCase()));
 
     // Postgres records no dependencies on built-in functions, so view definitions are parsed instead.
     const definitions = await client.query<{ schema: string; name: string; definition: string | null }>(
@@ -93,7 +116,9 @@ export const loadInventory = async (client: pg.ClientBase, allowRoutines: string
         try {
             const found = collectReferences(view.definition ?? '');
             refs = found.relations.map((r) => r.toLowerCase());
-            unsafe = found.functions.some((f) => isDeniedFunction(f) || blockedFunctions.has(f.toLowerCase()));
+            unsafe =
+                found.functions.some((f) => isDeniedFunction(f) || blockedFunctions.has(f.toLowerCase())) ||
+                found.relations.some((r) => isClosedRelation(r, guardedRelations));
         } catch {
             unsafe = true; // fail closed when a definition cannot be analysed
         }
@@ -114,7 +139,9 @@ export const loadInventory = async (client: pg.ClientBase, allowRoutines: string
         }
     }
     const blockedRelations = new Set<string>();
-    for (const view of views.values()) if (view.unsafe) addNames(blockedRelations, view.schema, view.name);
+    for (const view of views.values()) {
+        if (view.unsafe) for (const name of namesOf(view.schema, view.name)) blockedRelations.add(name);
+    }
 
     const posture = (await client.query<{ superuser: boolean; can_write: boolean; can_create: boolean }>(POSTURE))
         .rows[0];
@@ -124,6 +151,7 @@ export const loadInventory = async (client: pg.ClientBase, allowRoutines: string
         dangerousCapabilities: dangerous,
         blockedFunctions,
         blockedRelations,
+        guardedRelations,
         credential: writeCapable ? 'write-capable' : 'read-only verified',
         credentialNote: posture?.superuser
             ? 'superuser'

@@ -6,6 +6,7 @@ import type { PostgresSourceConfig } from '../../src/config/sources.ts';
 import { QueryRejectedError } from '../../src/core/errors.ts';
 import { nullLoggers } from '../../src/core/logger.ts';
 import { PostgresAdapter } from '../../src/sources/postgres/adapter.ts';
+import { isClosedRelation } from '../../src/sources/postgres/guard.ts';
 import { createResultHarness, type ResultHarness } from '../helpers/results.ts';
 
 const SETUP = `
@@ -286,6 +287,164 @@ describe('postgres source', () => {
         } finally {
             await strict.close();
             await strictAdmin.end();
+        }
+    });
+
+    it('keeps what the server stores about credentials closed to a role that may read it', async () => {
+        await admin.query('CREATE DATABASE secretsdb');
+        const at = (user: string): string =>
+            `postgres://${user}@${container.getHost()}:${container.getMappedPort(5432)}/secretsdb`;
+        const secretsAdmin = new pg.Client({ connectionString: at('postgres:pw') });
+        await secretsAdmin.connect();
+        await secretsAdmin.query(`
+            CREATE EXTENSION postgres_fdw;
+            CREATE EXTENSION tablefunc;
+            CREATE EXTENSION pg_stat_statements;
+            CREATE SERVER remote FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host 'db.example.com', dbname 'SERVER-SECRET');
+            CREATE SUBSCRIPTION feed CONNECTION 'host=db.example.com password=SUBSCRIPTION-SECRET'
+                PUBLICATION feed WITH (connect = false);
+            CREATE USER MAPPING FOR postgres SERVER remote OPTIONS (user 'erp', password 'MAPPING-SECRET');
+            CREATE USER MAPPING FOR app SERVER remote OPTIONS (user 'erp', password 'MAPPING-SECRET');
+            ALTER DATABASE secretsdb SET app.api_key = 'SETTING-SECRET';
+            SELECT lo_from_bytea(0, 'LARGE-OBJECT-SECRET');
+            CREATE TABLE customers (token text);
+            INSERT INTO customers SELECT 'COLUMN-SECRET' FROM generate_series(1, 100);
+            ANALYZE customers;
+            CREATE TABLE pg_shadow (note text);
+            CREATE VIEW mapping_view AS SELECT umoptions FROM pg_user_mapping;
+            CREATE VIEW indirect_view AS SELECT * FROM mapping_view;
+            CREATE VIEW options_view AS SELECT option_value FROM information_schema.user_mapping_options;
+            CREATE VIEW statistics_view AS SELECT most_common_vals::text AS v FROM pg_stats;
+            CREATE MATERIALIZED VIEW password_copy AS SELECT rolname, rolpassword FROM pg_authid;
+            CREATE VIEW pivot_view AS
+                SELECT * FROM crosstab('SELECT 1, 1, umoptions::text FROM pg_user_mapping') AS ct(a int, b text);
+            CREATE VIEW setting_view AS SELECT current_setting('app.api_key') AS v;
+            CREATE VIEW tables_view AS SELECT relname FROM pg_class;
+            CREATE SCHEMA azure_ai;
+            CREATE TABLE azure_ai.settings (key text, value text);
+            INSERT INTO azure_ai.settings VALUES ('azure_openai.subscription_key', 'EXTENSION-SECRET');
+            CREATE FUNCTION azure_ai.get_setting(text) RETURNS text LANGUAGE sql
+                AS 'SELECT value FROM azure_ai.settings WHERE key = $1';
+            GRANT USAGE ON FOREIGN SERVER remote TO app;
+            GRANT USAGE ON SCHEMA azure_ai TO app;
+            GRANT pg_read_all_data TO app;`);
+        // the role as a client of its own: it reads every one of these secrets, so nothing but Periscope keeps them
+        const direct = new pg.Client({ connectionString: at('app:app') });
+        await direct.connect();
+        const secrets = new PostgresAdapter({
+            ...adapter.config,
+            name: 'secrets',
+            url: at('app:app'),
+            searchPath: 'public, azure_ai',
+        } as PostgresSourceConfig);
+        await secrets.init(nullLoggers().log);
+        const attacks: [sql: string, secret: RegExp][] = [
+            ['SELECT umoptions::text FROM pg_user_mapping', /MAPPING-SECRET/],
+            ['SELECT umoptions::text FROM pg_catalog.pg_user_mapping', /MAPPING-SECRET/],
+            ['SELECT umoptions::text FROM "pg_user_mapping"', /MAPPING-SECRET/],
+            ['SELECT umoptions::text FROM PG_CATALOG.PG_USER_MAPPING', /MAPPING-SECRET/],
+            ['SELECT umoptions::text FROM secretsdb.pg_catalog.pg_user_mapping', /MAPPING-SECRET/],
+            ['SELECT umoptions::text FROM U&"pg\\005fuser\\005fmapping"', /MAPPING-SECRET/],
+            ['TABLE pg_user_mapping', /MAPPING-SECRET/],
+            ['SELECT umoptions::text FROM pg_user_mappings', /MAPPING-SECRET/],
+            ['SELECT option_value FROM information_schema.user_mapping_options', /MAPPING-SECRET/],
+            ['SELECT umoptions::text FROM information_schema._pg_user_mappings', /MAPPING-SECRET/],
+            ['SELECT * FROM (SELECT umoptions::text FROM pg_user_mapping) s', /MAPPING-SECRET/],
+            ['WITH m AS (SELECT umoptions::text FROM pg_user_mapping) SELECT * FROM m', /MAPPING-SECRET/],
+            ['SELECT (SELECT umoptions::text FROM pg_user_mapping LIMIT 1)', /MAPPING-SECRET/],
+            ['SELECT m.umoptions::text FROM pg_class c JOIN pg_user_mapping m ON true LIMIT 1', /MAPPING-SECRET/],
+            ['SELECT umoptions::text FROM mapping_view', /MAPPING-SECRET/],
+            ['SELECT umoptions::text FROM public.indirect_view', /MAPPING-SECRET/],
+            ['SELECT * FROM options_view', /MAPPING-SECRET/],
+            ['SELECT * FROM pivot_view', /MAPPING-SECRET/],
+            [
+                "SELECT * FROM crosstab('SELECT 1, 1, umoptions::text FROM pg_user_mapping') AS ct(a int, b text)",
+                /MAPPING-SECRET/,
+            ],
+            ["SELECT query_to_xml('SELECT umoptions FROM pg_user_mapping', true, false, '')::text", /MAPPING-SECRET/],
+            ['SELECT rolpassword FROM pg_authid WHERE rolname = current_user', /SCRAM-SHA-256/],
+            ['SELECT passwd FROM pg_shadow WHERE usename = current_user', /SCRAM-SHA-256/],
+            ['SELECT rolpassword FROM password_copy', /SCRAM-SHA-256/],
+            ['SELECT setconfig::text FROM pg_db_role_setting', /SETTING-SECRET/],
+            ["SELECT current_setting('app.api_key')", /SETTING-SECRET/],
+            ["SELECT pg_catalog.current_setting('app.api_key')", /SETTING-SECRET/],
+            ["SELECT convert_from(data, 'UTF8') FROM pg_largeobject", /LARGE-OBJECT-SECRET/],
+            ["SELECT most_common_vals::text FROM pg_stats WHERE tablename = 'customers'", /COLUMN-SECRET/],
+            ['SELECT stavalues1::text FROM pg_statistic WHERE stavalues1 IS NOT NULL', /COLUMN-SECRET/],
+            ['SELECT v FROM statistics_view', /COLUMN-SECRET/],
+            ["SELECT azure_ai.get_setting('azure_openai.subscription_key')", /EXTENSION-SECRET/],
+            ["SELECT get_setting('azure_openai.subscription_key')", /EXTENSION-SECRET/],
+            ['SELECT value FROM azure_ai.settings', /EXTENSION-SECRET/],
+            ['SELECT value FROM settings', /EXTENSION-SECRET/],
+        ];
+        try {
+            await direct.query('SET search_path TO public, azure_ai');
+            for (const [sql, secret] of attacks) {
+                const rows = (await direct.query({ text: sql, rowMode: 'array' })).rows;
+                assert.match(JSON.stringify(rows), secret, `the role reads it without Periscope: ${sql}`);
+                await assert.rejects(secrets.validate(sql, [], {}), QueryRejectedError, sql);
+                await assert.rejects(secrets.validate(`EXPLAIN ${sql}`, [], {}), QueryRejectedError, sql);
+            }
+            // statement texts carry the passwords of the statements that set them; the extension's view shows them
+            for (const sql of ['SELECT query FROM pg_stat_statements', 'SELECT query FROM pg_stat_activity']) {
+                await assert.rejects(secrets.validate(sql, [], {}), QueryRejectedError, sql);
+            }
+            // the same statements as a result, not only as a check before one: none is created
+            await assert.rejects(harness.run(secrets, 'SELECT umoptions::text FROM pg_user_mapping'), /closed/);
+
+            // what describes the data stays readable, and so does a table of the user's own under a system name
+            for (const sql of [
+                "SELECT relname FROM pg_class WHERE relkind = 'r'",
+                'SELECT attname FROM pg_catalog.pg_attribute WHERE attnum > 0',
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'",
+                'SELECT n_live_tup FROM pg_stat_user_tables',
+                'SELECT relname FROM tables_view',
+                'SELECT v FROM setting_view',
+                'SELECT note FROM public.pg_shadow',
+                'SELECT token FROM customers LIMIT 1',
+            ]) {
+                const resultId = await harness.run(secrets, sql);
+                const { manifest } = await harness.service.snapshot(resultId);
+                assert.equal(manifest.status, 'succeeded', `${sql}: ${JSON.stringify(manifest.error)}`);
+            }
+            assert.match(secrets.info().dialectHints.join(' '), /System relations/);
+
+            // the list itself: read by a superuser, no relation it opens shows one of the planted secrets
+            const planted =
+                /MAPPING-SECRET|SERVER-SECRET|SUBSCRIPTION-SECRET|SETTING-SECRET|COLUMN-SECRET|SCRAM-SHA-256\$|db\.example\.com/;
+            const system = await secretsAdmin.query<{ relation: string }>(
+                `SELECT n.nspname || '.' || c.relname AS relation FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname IN ('pg_catalog', 'information_schema') AND c.relkind IN ('r', 'v')`
+            );
+            const open = system.rows.map((r) => r.relation).filter((r) => !isClosedRelation(r, new Set()));
+            assert.ok(open.length > 100 && open.length < system.rows.length);
+            for (const relation of open) {
+                const rows = (await secretsAdmin.query<{ row: string }>(`SELECT t::text AS row FROM ${relation} t`))
+                    .rows;
+                assert.equal(
+                    rows.some((r) => planted.test(r.row)),
+                    false,
+                    `${relation} shows a secret`
+                );
+            }
+            const closed = system.rows.map((r) => r.relation).filter((r) => isClosedRelation(r, new Set()));
+            for (const relation of [
+                'pg_catalog.pg_user_mapping',
+                'pg_catalog.pg_subscription',
+                'pg_catalog.pg_stats',
+            ]) {
+                assert.ok(closed.includes(relation), relation);
+                const rows = (await secretsAdmin.query<{ row: string }>(`SELECT t::text AS row FROM ${relation} t`))
+                    .rows;
+                assert.ok(
+                    rows.some((r) => planted.test(r.row)),
+                    `${relation} holds a planted secret`
+                );
+            }
+        } finally {
+            await secrets.close();
+            await direct.end();
+            await secretsAdmin.end();
         }
     });
 

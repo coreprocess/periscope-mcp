@@ -106,6 +106,8 @@ PERISCOPE_SOURCE_2_ROLES=Periscope.Finance, Periscope.Audit   # callers with eit
 | `SEARCH_PATH` | Session search path |
 | `ALLOW_ROUTINES` | Comma-separated functions (`schema.name` or `name`) cleared after review; only relevant in strict mode |
 
+**System relations.** Of `pg_catalog` and `information_schema` a query reads what describes the structure of the data and counters of activity, by a reviewed list. Relations that hold credentials or lead to them are closed on every `postgres` source, whatever the role may read, and no key opens them: user mappings and foreign servers, `pg_authid`, `pg_shadow`, `pg_roles`, `pg_user`, `pg_db_role_setting`, `pg_subscription`, `pg_largeobject`, `pg_settings`, `pg_stats` and `pg_statistic`, `pg_stat_activity`, the schemas `pg_toast` and `azure_ai`; with them `current_setting`, the view `pg_stat_statements`, and every view that reads one of them (`docs/CONCEPT.md` §7.6). A query that names one is rejected. A table of your own that carries such a name is read with its schema in front (`public.pg_shadow`).
+
 ### `oracle`
 
 | Key | Description |

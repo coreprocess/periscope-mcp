@@ -14,7 +14,7 @@ import type {
     TabularStream,
 } from '../adapter.ts';
 import { likePattern, parseOptions, remaining, splitPath } from '../common.ts';
-import { ensureParser, parseReadOnlyQuery } from './guard.ts';
+import { ensureParser, isClosedRelation, parseReadOnlyQuery } from './guard.ts';
 import { loadInventory, type PostgresInventory } from './inventory.ts';
 import { type ExtensionTypes, type FieldDescription, mapField, SESSION_SETTINGS, typeParsers } from './types.ts';
 
@@ -34,6 +34,10 @@ const optionsSchema = z
 const paramsSchema = z.array(
     z.union([z.string(), z.number(), z.boolean(), z.null(), z.record(z.string(), z.unknown()), z.array(z.unknown())])
 );
+
+/** What a query may read of the schemas of the server itself; shown to agents as a hint and with a rejection. */
+const SYSTEM_RELATIONS_HINT =
+    'of pg_catalog and information_schema a query reads what describes the structure of the data (pg_class, pg_attribute, pg_proc, information_schema.columns, …) and counters of activity (pg_stat_user_tables, …), not credentials, settings, foreign server options, statistics with column contents or statement texts.';
 
 interface Plan {
     sql: string;
@@ -185,6 +189,7 @@ export class PostgresAdapter implements SourceAdapter {
                 'Bind parameters as $1, $2, … with params: [value, …].',
                 'Use LIMIT/OFFSET for paging inside SQL; large results are fine, they are exported to files.',
                 'Use options.explain (and options.analyze) to get the execution plan instead of data.',
+                `System relations: ${SYSTEM_RELATIONS_HINT}`,
                 ...(inventory?.strict
                     ? ['User-defined functions are blocked on this source unless allowlisted (ALLOW_ROUTINES).']
                     : []),
@@ -216,15 +221,21 @@ export class PostgresAdapter implements SourceAdapter {
         const parsed = parseReadOnlyQuery(query);
         const inventory = await this.#refreshInventory();
         for (const name of parsed.functions) {
-            if (inventory.blockedFunctions.has(name.toLowerCase())) {
-                throw new QueryRejectedError(
-                    `Function '${name}' is blocked on this source (it may write through another connection); allowlist it with ALLOW_ROUTINES after review`
-                );
-            }
+            const reason = inventory.blockedFunctions.get(name.toLowerCase());
+            if (reason) throw new QueryRejectedError(`Function '${name}' is blocked on this source: ${reason}`);
         }
         for (const relation of parsed.relations) {
+            if (isClosedRelation(relation, inventory.guardedRelations)) {
+                throw new QueryRejectedError(
+                    `Relation '${relation}' is closed: ${SYSTEM_RELATIONS_HINT}${
+                        relation.includes('.') ? '' : ' A table of your own with this name is read as schema.name.'
+                    }`
+                );
+            }
             if (inventory.blockedRelations.has(relation.toLowerCase())) {
-                throw new QueryRejectedError(`View '${relation}' uses functions with side effects and is blocked`);
+                throw new QueryRejectedError(
+                    `View '${relation}' is blocked: it calls a function or reads a system relation that queries may not use`
+                );
             }
         }
         let sql = query.trim().replace(/;\s*$/, '');

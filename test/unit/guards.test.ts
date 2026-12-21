@@ -17,7 +17,13 @@ import {
     literal as mysqlLiteral,
 } from '../../src/sources/mysql/lexer.ts';
 import { checkReadOnlyStatement, lex } from '../../src/sources/oracle/lexer.ts';
-import { collectReferences, ensureParser, parseReadOnlyQuery } from '../../src/sources/postgres/guard.ts';
+import {
+    collectReferences,
+    ensureParser,
+    isClosedRelation,
+    isDeniedFunction,
+    parseReadOnlyQuery,
+} from '../../src/sources/postgres/guard.ts';
 import { isAllowedOnWire, parseReadOnlyCommand } from '../../src/sources/redis/guard.ts';
 import {
     compileRules,
@@ -112,6 +118,198 @@ describe('postgres syntax-tree guard', () => {
         const found = collectReferences('SELECT f(1), s.g(x) FROM a JOIN b.c ON true');
         assert.deepEqual(found.functions, ['f', 's.g']);
         assert.deepEqual(found.relations.sort(), ['a', 'b.c']);
+    });
+
+    it('rejects functions that hand out settings, statement texts or relations given by name', () => {
+        for (const sql of [
+            "SELECT current_setting('app.api_key')",
+            "SELECT pg_catalog.current_setting('app.api_key', true)",
+            "SELECT CURRENT_SETTING('server_version')",
+            'SELECT name, setting FROM pg_show_all_settings()',
+            'SELECT * FROM pg_show_all_file_settings()',
+            'SELECT * FROM pg_hba_file_rules()',
+            'SELECT * FROM pg_ident_file_mappings()',
+            'SELECT query FROM pg_stat_get_activity(NULL)',
+            'SELECT pg_stat_get_backend_activity(1)',
+            'SELECT conninfo FROM pg_stat_get_wal_receiver()',
+            'SELECT query FROM pg_stat_statements(true)',
+            'SELECT statement FROM pg_prepared_statement()',
+            'SELECT statement FROM pg_cursor()',
+            "SELECT * FROM crosstab('SELECT 1, 1, umoptions::text FROM pg_user_mapping') AS ct(a int, b text)",
+            "SELECT * FROM public.crosstab2('SELECT 1, 1, rolpassword FROM pg_authid')",
+            "SELECT * FROM connectby('pg_authid', 'rolname', 'rolpassword', 'x', 0) AS t(a text, b text, c int)",
+            "SELECT * FROM xpath_table('oid', 'umoptions', 'pg_user_mapping', '/x', 'true') AS t(a int, b text)",
+            "SELECT get_raw_page('pg_authid', 0)",
+            "SELECT * FROM pg_get_wal_block_info('0/0', '0/1')",
+            "SELECT azure_ai.get_setting('azure_openai.subscription_key')",
+            'SELECT "azure_ai".get_setting($1)',
+            'SELECT azure_ai.anything_new()',
+        ]) {
+            assert.throws(() => parseReadOnlyQuery(sql), QueryRejectedError, sql);
+        }
+        // a view is judged by what its author wrote: a setting it names stays, the rest blocks it
+        assert.equal(isDeniedFunction('current_setting'), false);
+        for (const name of ['crosstab', 'public.crosstab3', 'pg_show_all_settings', 'pg_stat_statements']) {
+            assert.equal(isDeniedFunction(name), true, name);
+        }
+        for (const name of ['cron.schedule', 'azure_ai.get_setting', 'AZURE_AI.version', 'dblink.anything']) {
+            assert.equal(isDeniedFunction(name), true, name);
+        }
+        for (const name of ['count', 'pg_catalog.version', 'app.get_setting', 'pg_stat_get_numscans']) {
+            assert.equal(isDeniedFunction(name), false, name);
+        }
+    });
+
+    it('closes the system relations that are not on the reviewed list', () => {
+        // what a server reports for the guarded schemas, and one extension relation the list does not know
+        const guarded = new Set(
+            [
+                'pg_catalog.pg_class',
+                'pg_catalog.pg_authid',
+                'pg_catalog.pg_shadow',
+                'pg_catalog.pg_user_mapping',
+                'pg_catalog.pg_user_mappings',
+                'pg_catalog.pg_stats',
+                'pg_catalog.pg_settings',
+                'pg_catalog.pg_dist_authinfo',
+                'information_schema.tables',
+                'information_schema.user_mapping_options',
+                'information_schema._pg_user_mappings',
+                'azure_ai.settings',
+            ].map((name) => name.toLowerCase())
+        );
+        const closed = (relation: string): boolean => isClosedRelation(relation, guarded);
+
+        const mustBeClosed = [
+            'pg_authid',
+            'pg_shadow',
+            'pg_roles',
+            'pg_user',
+            'pg_db_role_setting',
+            'pg_user_mapping',
+            'pg_user_mappings',
+            'pg_foreign_server',
+            'pg_foreign_data_wrapper',
+            'pg_foreign_table',
+            'pg_subscription',
+            'pg_largeobject',
+            'pg_statistic',
+            'pg_statistic_ext_data',
+            'pg_stats',
+            'pg_stats_ext',
+            'pg_stats_ext_exprs',
+            'pg_settings',
+            'pg_file_settings',
+            'pg_hba_file_rules',
+            'pg_stat_activity',
+            'pg_prepared_statements',
+            'pg_stat_wal_receiver',
+            'pg_rewrite',
+            'pg_a_relation_of_a_later_version',
+        ];
+        for (const name of mustBeClosed) assert.equal(closed(`pg_catalog.${name}`), true, name);
+        for (const name of [
+            'user_mapping_options',
+            'user_mappings',
+            '_pg_user_mappings',
+            '_pg_foreign_servers',
+            'foreign_server_options',
+            'foreign_data_wrapper_options',
+            'foreign_table_options',
+            'column_options',
+            'a_view_of_a_later_version',
+        ]) {
+            assert.equal(closed(`information_schema.${name}`), true, name);
+        }
+        // the other schemas of the server and those of extensions that keep secrets are closed as a whole
+        for (const relation of [
+            'pg_toast.pg_toast_1213',
+            'pg_temp_3.anything',
+            'pg_toast_temp_3.x',
+            'azure_ai.settings',
+        ]) {
+            assert.equal(closed(relation), true, relation);
+        }
+        // a bare name is closed when the server has a closed relation of that name in a guarded schema
+        for (const relation of [
+            'pg_authid',
+            'pg_user_mapping',
+            'pg_stats',
+            'pg_dist_authinfo',
+            'user_mapping_options',
+            '_pg_user_mappings',
+            'settings',
+        ]) {
+            assert.equal(closed(relation), true, relation);
+        }
+        // spelled differently: upper case, and a quoted name with a dot never opens a system schema
+        for (const relation of ['PG_CATALOG.PG_AUTHID', 'Pg_Authid', 'pg_catalog.x.y', 'pg_catalog.pg_class.x']) {
+            assert.equal(closed(relation), true, relation);
+        }
+
+        for (const relation of [
+            'pg_class',
+            'pg_catalog.pg_class',
+            'pg_catalog.pg_attribute',
+            'pg_catalog.pg_stat_user_tables',
+            'tables',
+            'information_schema.tables',
+            'information_schema.columns',
+            'orders',
+            'public.orders',
+            // tables of the user's own carry any name once their schema is written
+            'public.pg_authid',
+            'app.settings',
+            'constructor.x',
+            'x.pg_catalog.pg_authid',
+        ]) {
+            assert.equal(closed(relation), false, relation);
+        }
+    });
+
+    it('sees a closed relation wherever a statement names it', () => {
+        const guarded = new Set(['pg_catalog.pg_authid', 'pg_catalog.pg_user_mapping', 'pg_catalog.pg_class']);
+        const reads = (sql: string): boolean =>
+            parseReadOnlyQuery(sql).relations.some((relation) => isClosedRelation(relation, guarded));
+        for (const sql of [
+            'SELECT rolpassword FROM pg_authid',
+            'SELECT rolpassword FROM pg_catalog.pg_authid',
+            'SELECT rolpassword FROM postgres.pg_catalog.pg_authid',
+            'SELECT rolpassword FROM "pg_authid"',
+            'SELECT rolpassword FROM "pg_catalog"."pg_authid" AS a',
+            'SELECT rolpassword FROM PG_CATALOG.PG_AUTHID',
+            'SELECT rolpassword FROM U&"pg\\005fauthid"',
+            'SELECT rolpassword FROM pg_catalog . /* c */ pg_authid',
+            'SELECT rolpassword FROM ONLY pg_authid',
+            'SELECT rolpassword FROM pg_authid*',
+            'TABLE pg_authid',
+            'SELECT * FROM (SELECT * FROM pg_authid) s',
+            'SELECT (SELECT rolpassword FROM pg_authid LIMIT 1)',
+            'SELECT 1 WHERE EXISTS (SELECT 1 FROM pg_authid WHERE rolpassword LIKE $1)',
+            'SELECT 1 WHERE 1 IN (TABLE pg_authid)',
+            'WITH a AS (SELECT * FROM pg_authid) SELECT * FROM a',
+            'WITH a AS MATERIALIZED (TABLE pg_user_mapping) SELECT * FROM a',
+            'SELECT * FROM pg_class c JOIN pg_authid a ON a.oid = c.relowner',
+            'SELECT * FROM pg_class c, LATERAL (SELECT * FROM pg_authid WHERE oid = c.relowner) a',
+            'SELECT 1 UNION ALL SELECT count(*) FROM pg_authid',
+            'SELECT a FROM pg_authid a',
+            'SELECT row_to_json(pg_authid) FROM pg_authid',
+            'SELECT 1 ORDER BY (SELECT rolpassword FROM pg_authid LIMIT 1)',
+            'SELECT count(*) FILTER (WHERE EXISTS (TABLE pg_authid)) FROM pg_class',
+            'SELECT * FROM pg_class WHERE relowner = ANY (ARRAY(SELECT oid FROM pg_authid))',
+            'EXPLAIN SELECT * FROM pg_authid',
+            'EXPLAIN (ANALYZE) SELECT * FROM pg_authid',
+            'VALUES ((SELECT rolpassword FROM pg_authid LIMIT 1))',
+        ]) {
+            assert.equal(reads(sql), true, sql);
+        }
+        for (const sql of [
+            'SELECT relname FROM pg_class',
+            "SELECT 'pg_authid', 'FROM pg_authid'",
+            'SELECT 1 AS pg_authid',
+        ]) {
+            assert.equal(reads(sql), false, sql);
+        }
     });
 });
 
