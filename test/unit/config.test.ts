@@ -176,6 +176,69 @@ describe('source configuration', () => {
         assert.ok(rest({ ...scope, BASE_URL: 'http://localhost:8080' }));
     });
 
+    it('parses sftp sources and starts none whose server it could not tell from another', () => {
+        const fingerprint = 'SHA256:Zm9yLWV4YW1wbGUtb25seS1ub3QtYS1yZWFsLWtleQo';
+        const sftp = (keys: Record<string, string>) => {
+            const env: Record<string, string> = { PERISCOPE_SOURCE_N: '1' };
+            const all = { NAME: 'exchange', TYPE: 'sftp', HOST: 'sftp.example.com', USER: 'reader', ...keys };
+            for (const [key, value] of Object.entries(all)) env[`PERISCOPE_SOURCE_0_${key}`] = value;
+            return parseSources(env, defaults)[0];
+        };
+        const plain = sftp({ PASSWORD: 'p', HOST_KEY: fingerprint });
+        assert.ok(plain?.type === 'sftp');
+        assert.deepEqual(
+            { ...plain.ssh, root: plain.root, maxDepth: plain.maxDepth, maxEntries: plain.maxEntries },
+            {
+                host: 'sftp.example.com',
+                port: 22,
+                user: 'reader',
+                password: 'p',
+                privateKey: undefined,
+                passphrase: undefined,
+                hostKeys: [fingerprint],
+                trustAnyHostKey: false,
+                legacyAlgorithms: false,
+                root: '.',
+                maxDepth: 32,
+                maxEntries: 1_000_000,
+            }
+        );
+        const keyed = sftp({
+            PORT: '2222',
+            PRIVATE_KEY: '-----BEGIN OPENSSH PRIVATE KEY-----\\nAAAA\\n-----END OPENSSH PRIVATE KEY-----',
+            PASSPHRASE: 'pp',
+            HOST_KEY: `${fingerprint}, SHA256:${'A'.repeat(43)}`,
+            LEGACY_ALGORITHMS: 'true',
+            ROOT: '/srv/exchange',
+            MAX_DEPTH: '4',
+            MAX_ENTRIES: '5000',
+        });
+        assert.ok(keyed?.type === 'sftp');
+        assert.equal(keyed.ssh.port, 2222);
+        assert.equal(
+            keyed.ssh.privateKey,
+            '-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----'
+        );
+        assert.equal(keyed.ssh.hostKeys.length, 2);
+        assert.ok(keyed.ssh.legacyAlgorithms && keyed.maxDepth === 4 && keyed.maxEntries === 5000);
+        assert.equal(keyed.root, '/srv/exchange');
+        const untested = sftp({ PASSWORD: 'p', TRUST_ANY_HOST_KEY: 'true' });
+        assert.ok(untested?.type === 'sftp' && untested.ssh.trustAnyHostKey);
+        for (const [keys, reason] of [
+            [{ PASSWORD: 'p' }, /needs HOST_KEY/],
+            [{ PASSWORD: 'p', TRUST_ANY_HOST_KEY: 'false' }, /needs HOST_KEY/],
+            [{ PASSWORD: 'p', HOST_KEY: fingerprint, TRUST_ANY_HOST_KEY: 'true' }, /exclude each other/],
+            [{ PASSWORD: 'p', HOST_KEY: 'MD5:aa:bb:cc' }, /must be a fingerprint/],
+            [{ PASSWORD: 'p', HOST_KEY: `${fingerprint}=` }, /must be a fingerprint/],
+            [{ HOST_KEY: fingerprint }, /PASSWORD or PRIVATE_KEY/],
+            [{ PASSWORD: 'p', PASSPHRASE: 'pp', HOST_KEY: fingerprint }, /PASSPHRASE needs PRIVATE_KEY/],
+            [{ PASSWORD: 'p', HOST_KEY: fingerprint, MAX_DEPTH: '0' }, /MAX_DEPTH/],
+            [{ PASSWORD: 'p', HOST_KEY: fingerprint, COMMAND: 'ls' }, /COMMAND/],
+        ] as const) {
+            expectConfigError(() => sftp(keys), reason);
+        }
+    });
+
     it('parses rest sources with rules, headers and script variables', () => {
         const [source] = parseSources(
             {

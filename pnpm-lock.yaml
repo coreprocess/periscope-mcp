@@ -73,6 +73,9 @@ importers:
       pino:
         specifier: 10.4.0
         version: 10.4.0
+      ssh2:
+        specifier: 1.17.0
+        version: 1.17.0
       undici:
         specifier: 8.14.1
         version: 8.14.1
@@ -104,6 +107,9 @@ importers:
       '@types/pg-cursor':
         specifier: 2.7.2
         version: 2.7.2
+      '@types/ssh2':
+        specifier: 1.15.6
+        version: 1.15.6
       testcontainers:
         specifier: 12.2.2
         version: 12.2.2(bare-buffer@3.7.3)

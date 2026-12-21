@@ -1,0 +1,7 @@
+PasswordAuthentication yes
+PubkeyAuthentication yes
+AuthorizedKeysFile /etc/ssh/authorized_keys
+PermitTTY yes
+AllowTcpForwarding yes
+Subsystem sftp internal-sftp
+LogLevel VERBOSE

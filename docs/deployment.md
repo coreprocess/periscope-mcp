@@ -132,6 +132,7 @@ Read-only does not depend on the credential, but read-only credentials are a fre
 | KIM | A service account with an API key and only the built-in *Reader* role on the stage (or narrower assignments). Periscope's HTTP client additionally blocks every request outside its read allowlist. |
 | Redis | An ACL user with `+@read -@write -@dangerous -@scripting`, or a *Data Reader* access policy |
 | REST | For an API that accepts Entra tokens, the Periscope identity itself (`AUTH=azure`, `AUTH_SCOPE`): assign it only an app role or application user that reads. Otherwise a read-only API user or token where the API offers one, passed to the script as `VAR_*` secrets. Without a read-only credential, `ALLOW` is what keeps the source read-only: list only requests the API documents as reads. |
+| SFTP | A user of its own that may only list and read under the source's `ROOT`, confined to SFTP and its directory where the server can (OpenSSH: `ForceCommand internal-sftp`, `ChrootDirectory`), with a key instead of a password. The source reaches `HOST`:`PORT` only, and needs the fingerprint of the server's host key (`HOST_KEY`) |
 
 `list_sources` shows each source's credential state (`read-only verified`, `unverified` or `write-capable`).
 

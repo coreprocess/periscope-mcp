@@ -12,6 +12,7 @@ import { PostgresAdapter } from './postgres/adapter.ts';
 import { RedisAdapter } from './redis/adapter.ts';
 import { ResourceGraphAdapter } from './resourcegraph/adapter.ts';
 import { RestAdapter } from './rest/adapter.ts';
+import { SftpAdapter } from './sftp/adapter.ts';
 
 export const createAdapter = (config: SourceConfig): SourceAdapter => {
     switch (config.type) {
@@ -35,6 +36,8 @@ export const createAdapter = (config: SourceConfig): SourceAdapter => {
             return new KimAdapter(config);
         case 'rest':
             return new RestAdapter(config);
+        case 'sftp':
+            return new SftpAdapter(config);
     }
 };
 

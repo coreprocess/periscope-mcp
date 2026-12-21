@@ -14,8 +14,9 @@ Periscope is an MCP server that gives AI agents **strictly read-only** query acc
 | Redis (standalone or cluster) | One read-only Redis command; `SCAN` as key export | NDJSON (gzip) |
 | KIM | Node or record query language | NDJSON (gzip); offloaded contents referenced in place |
 | Any HTTP API (`rest`) | One HTTP request: request line, headers, body | NDJSON (gzip); binary responses referenced, fetched again on read |
+| SFTP server | Glob or prefix under a root directory | NDJSON listing; contents referenced in place |
 
-Agents get the full read capability of each source. Writes cannot get through: on the API-based sources, write operations are never offered and are blocked on the wire; on the query-language sources they are filtered at several independent layers; for HTTP APIs, only the requests the operator declares as reads are sent. The guarantee holds even when the configured credential could write.
+Agents get the full read capability of each source. Writes cannot get through: on the API-based sources and on SFTP servers, write operations are never offered and are blocked on the wire; on the query-language sources they are filtered at several independent layers; for HTTP APIs, only the requests the operator declares as reads are sent. The guarantee holds even when the configured credential could write.
 
 A query never returns data inline. It produces a **result** that the agent either pages through in small windows (`read_result`) or downloads over HTTP and processes with its own tools (`curl`, DuckDB, `jq`, pandas). The flow is the same for five rows or fifty million.
 
@@ -29,7 +30,7 @@ The full design is in [docs/CONCEPT.md](docs/CONCEPT.md).
 | `describe` | Metadata, drilled down step by step (schemas → tables → columns, containers → sampled schemas, prefixes, …) |
 | `query` | Starts a query and returns a `resultId` immediately; non-read-only queries are rejected synchronously |
 | `get_result` | Status, schema, row counts, window limits and one manifest URL for downloads |
-| `read_result` | One window of rows, or (blob, KIM and REST results) lines of a text file or an image |
+| `read_result` | One window of rows, or (blob, SFTP, KIM and REST results) lines of a text file or an image |
 | `cancel_query` | Stops a running query |
 
 A typical session:

@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { parseIsoDuration } from '../core/duration.ts';
 import { type AllowRule, compileRules } from '../sources/rest/guard.ts';
+import type { SshEndpoint } from '../sources/ssh/connection.ts';
+import { isHostKeyFingerprint } from '../sources/ssh/guard.ts';
 
 export const SOURCE_TYPES = [
     'postgres',
@@ -13,6 +15,7 @@ export const SOURCE_TYPES = [
     'redis',
     'kim',
     'rest',
+    'sftp',
 ] as const;
 export type SourceType = (typeof SOURCE_TYPES)[number];
 
@@ -166,6 +169,22 @@ const schemas = {
         MAX_RESPONSE_BYTES: positiveInt.optional(),
         MAX_REQUESTS: positiveInt.optional(),
     }),
+    sftp: z.object({
+        ...common,
+        TYPE: z.literal('sftp'),
+        HOST: z.string().min(1),
+        PORT: port.optional(),
+        USER: z.string().min(1),
+        PASSWORD: z.string().optional(),
+        PRIVATE_KEY: z.string().optional(),
+        PASSPHRASE: z.string().optional(),
+        HOST_KEY: list.optional(),
+        TRUST_ANY_HOST_KEY: bool.optional(),
+        LEGACY_ALGORITHMS: bool.optional(),
+        ROOT: z.string().min(1).optional(),
+        MAX_DEPTH: positiveInt.optional(),
+        MAX_ENTRIES: positiveInt.optional(),
+    }),
 } as const;
 
 /** Types that take `VAR_<NAME>` keys: values handed to the source's script, all treated as secrets. */
@@ -174,7 +193,17 @@ export const VAR_KEY_TYPES: ReadonlySet<SourceType> = new Set(['rest']);
 export const sourceKeySchemas = schemas;
 
 /** Keys that hold secrets. Their values are never logged or echoed. */
-export const SECRET_KEYS = new Set(['PASSWORD', 'KEY', 'API_KEY', 'SAS', 'CONNECTION_STRING', 'URL', 'CONNECT_STRING']);
+export const SECRET_KEYS = new Set([
+    'PASSWORD',
+    'KEY',
+    'API_KEY',
+    'SAS',
+    'CONNECTION_STRING',
+    'URL',
+    'CONNECT_STRING',
+    'PRIVATE_KEY',
+    'PASSPHRASE',
+]);
 
 type Raw<T extends SourceType> = z.infer<(typeof schemas)[T]>;
 
@@ -303,6 +332,15 @@ export interface RestSourceConfig extends CommonSourceConfig {
     azureAuth: { scope: string; origins: string[] } | undefined;
 }
 
+export interface SftpSourceConfig extends CommonSourceConfig {
+    type: 'sftp';
+    ssh: SshEndpoint;
+    /** The directory queries are relative to, as configured; the server resolves it at every connection. */
+    root: string;
+    maxDepth: number;
+    maxEntries: number;
+}
+
 export type SourceConfig =
     | PostgresSourceConfig
     | OracleSourceConfig
@@ -313,7 +351,8 @@ export type SourceConfig =
     | ResourceGraphSourceConfig
     | RedisSourceConfig
     | KimSourceConfig
-    | RestSourceConfig;
+    | RestSourceConfig
+    | SftpSourceConfig;
 
 export interface SourceDefaults {
     maxQueryDurationMs: number;
@@ -350,6 +389,37 @@ const buildOracleConnectString = (raw: Raw<'oracle'>): string => {
     }
     if (!raw.SERVICE_NAME) throw new Error('needs SID or SERVICE_NAME together with HOST');
     return `${raw.HOST}:${portNumber}/${raw.SERVICE_NAME}`;
+};
+
+/** The SSH server of a source, from its `HOST`, `USER`, credential and host key settings. */
+const sshEndpoint = (raw: Raw<'sftp'>): SshEndpoint => {
+    if (!raw.PASSWORD && !raw.PRIVATE_KEY) throw new Error('needs PASSWORD or PRIVATE_KEY');
+    if (raw.PASSPHRASE && !raw.PRIVATE_KEY) throw new Error('PASSPHRASE needs PRIVATE_KEY');
+    const hostKeys = raw.HOST_KEY ?? [];
+    const trustAnyHostKey = raw.TRUST_ANY_HOST_KEY ?? false;
+    for (const fingerprint of hostKeys) {
+        if (!isHostKeyFingerprint(fingerprint)) {
+            throw new Error(
+                `HOST_KEY entry '${fingerprint}' must be a fingerprint as ssh-keygen -l prints it (SHA256:…)`
+            );
+        }
+    }
+    if (hostKeys.length === 0 && !trustAnyHostKey) {
+        throw new Error("needs HOST_KEY, the fingerprint of the server's host key (SHA256:…)");
+    }
+    if (hostKeys.length > 0 && trustAnyHostKey) throw new Error('HOST_KEY and TRUST_ANY_HOST_KEY exclude each other');
+    return {
+        host: raw.HOST,
+        port: raw.PORT ?? 22,
+        user: raw.USER,
+        password: raw.PASSWORD,
+        // a key pasted into one line of an env file keeps its line breaks as \n
+        privateKey: raw.PRIVATE_KEY?.includes('\n') ? raw.PRIVATE_KEY : raw.PRIVATE_KEY?.replace(/\\n/g, '\n'),
+        passphrase: raw.PASSPHRASE,
+        hostKeys,
+        trustAnyHostKey,
+        legacyAlgorithms: raw.LEGACY_ALGORITHMS ?? false,
+    };
 };
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -574,6 +644,17 @@ export const buildSourceConfig = (
                 maxRequests: r.MAX_REQUESTS ?? 1000,
                 vars,
                 azureAuth: restAzureAuth(r, baseUrl, rules, allowHeaders),
+            };
+        }
+        case 'sftp': {
+            const r = raw as Raw<'sftp'>;
+            return {
+                ...base,
+                type: 'sftp',
+                ssh: sshEndpoint(r),
+                root: r.ROOT ?? '.',
+                maxDepth: r.MAX_DEPTH ?? 32,
+                maxEntries: r.MAX_ENTRIES ?? 1_000_000,
             };
         }
     }

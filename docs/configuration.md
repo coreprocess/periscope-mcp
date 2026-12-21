@@ -51,7 +51,7 @@ All configuration comes from environment variables. For local use, `--env-file <
 ```bash
 PERISCOPE_SOURCE_N=3                 # number of sources; indices run 0 … N-1
 PERISCOPE_SOURCE_<i>_NAME=…          # identifier used in tool calls: [a-z0-9_-]{1,64}, unique
-PERISCOPE_SOURCE_<i>_TYPE=…          # postgres | oracle | mssql | cosmos | blob | loganalytics | resourcegraph | redis | kim | rest
+PERISCOPE_SOURCE_<i>_TYPE=…          # postgres | oracle | mssql | cosmos | blob | loganalytics | resourcegraph | redis | kim | rest | sftp
 PERISCOPE_SOURCE_<i>_<KEY>=…
 ```
 
@@ -219,6 +219,88 @@ export function check(request) {
 
 with `ALLOW=POST /service` and, where the API needs it, `ALLOW_HEADERS=soapaction`. The pattern is anchored at the start and accepts only what it recognises: an envelope that begins with a header block, a comment or anything else is rejected, because the API might read another operation from it than the one checked. List only operations the API documents as reads.
 
+### `sftp`
+
+A directory tree on an SFTP server. The query selects files by a glob or prefix; the result is the listing, and file
+contents stay on the server and are read through the result (concept §2, §6.1).
+
+| Key | Description |
+|---|---|
+| `HOST` | Host name or address of the server |
+| `PORT` | Default `22` |
+| `USER` | User to sign in as |
+| `PASSWORD` | Password; also answers a keyboard-interactive prompt |
+| `PRIVATE_KEY` | Private key, instead of or in addition to `PASSWORD`, in the OpenSSH format (`-----BEGIN OPENSSH PRIVATE KEY-----`, as `ssh-keygen` writes it) or the older PEM format. Line breaks may be written as `\n` |
+| `PASSPHRASE` | Passphrase of an encrypted `PRIVATE_KEY` |
+| `HOST_KEY` | Fingerprints of the server's host key, comma-separated: `SHA256:…` as `ssh-keygen -l` prints them. Required. Periscope checks it on every connection and refuses a server that presents another key |
+| `TRUST_ANY_HOST_KEY` | `true`: accept whatever key the server presents, instead of `HOST_KEY`. For tests only: anyone who can answer at the address then gets the password; `list_sources` shows a warning |
+| `LEGACY_ALGORITHMS` | `true`: also offer the older algorithms listed below; default `false` |
+| `ROOT` | Directory that queries are relative to and cannot leave; default `.`, the directory the server puts the user in |
+| `MAX_DEPTH` | Deepest directory level below `ROOT` a query enters; default `32` |
+| `MAX_ENTRIES` | Most directory entries one query reads; default `1000000` |
+
+`PASSWORD`, `PRIVATE_KEY` and `PASSPHRASE` are secrets; keep each in a secret of its own. A source needs `PASSWORD`
+or `PRIVATE_KEY`.
+
+```bash
+PERISCOPE_SOURCE_0_NAME=exchange
+PERISCOPE_SOURCE_0_TYPE=sftp
+PERISCOPE_SOURCE_0_DESCRIPTION="File exchange with partners: inbound/<partner>/ and outbound/<partner>/"
+PERISCOPE_SOURCE_0_HOST=sftp.example.com
+PERISCOPE_SOURCE_0_USER=periscope
+PERISCOPE_SOURCE_0_PRIVATE_KEY=…          # from the secret store
+PERISCOPE_SOURCE_0_HOST_KEY=SHA256:Zm9yLWV4YW1wbGUtb25seS1ub3QtYS1yZWFsLWtleQo
+PERISCOPE_SOURCE_0_ROOT=/exchange
+```
+
+**The host key.** Ask the server's operator for the fingerprint. `ssh-keyscan -p 22 sftp.example.com | ssh-keygen -lf -`
+prints what the server presents, one line per key type with the fingerprint second; that is only as trustworthy as
+the network it is run in, so compare it with what the operator names. Periscope prefers the server's Ed25519 key,
+then ECDSA, then RSA; name the fingerprint of the first of these the server has, or all of them. Before a server
+changes its key, add the new fingerprint next to the old one. A source whose server presents another key does not
+start; `list_sources` shows the fingerprint that was presented.
+
+**The network.** The source opens TCP connections to `HOST`:`PORT` and to nothing else: one when Periscope starts,
+then one per running query or file read, at most four at a time. A connection that is not in use is closed after 30
+seconds.
+
+**The user's rights.** The user needs to list and read under `ROOT`, and no more. Periscope cannot write whatever
+the user may do (concept §7.1 A), but give it a user that may only read where the server offers one, and keep it to
+SFTP (`ForceCommand internal-sftp` with a `ChrootDirectory` on OpenSSH): the server then refuses what Periscope never
+asks for.
+
+**Queries.** `inbound/partner-a/*.csv`, `outbound/**/*.xml`, or a prefix such as `archive/2026-`. `*` and `?` match
+within one path segment, `**` across segments. Each row is a file, a directory or a link, with `path`, `name`, `kind`,
+`size` and `modified`; files carry a `file` path to read or download them through the result. A query reads only the
+directories its pattern can match, starting at the deepest directory the pattern names; it fails with
+`limit_exceeded` when it would go deeper than `MAX_DEPTH` or read more than `MAX_ENTRIES` entries.
+
+**Links.** A symbolic link is listed with where it leads (`target`, `targetKind`). It is followed, for listing and
+for reading, only if it leads to something under `ROOT`; a link that leads elsewhere or nowhere is listed with
+`target: null`. Periscope asks the server where a link leads and then checks every directory on the way, so this
+holds on servers that do not resolve links themselves. It is a check at the time of the query: someone who can
+change links on the server while a query runs can win a race against it. Where that matters, confine the user on the
+server (`ChrootDirectory`).
+
+**Files that change.** A file is read only as it was listed: if its size or modification time differ, reading it
+through the result fails and the query has to be run again. A file that is rewritten with the same size within the
+same second is not noticed; SFTP offers nothing better to tell by.
+
+**Algorithms.** Periscope offers what a current OpenSSH client offers, as far as its SSH library has it:
+
+| | Offered | With `LEGACY_ALGORITHMS=true` also |
+|---|---|---|
+| Key exchange | `curve25519-sha256` (and `@libssh.org`), `ecdh-sha2-nistp256`/`384`/`521`, `diffie-hellman-group-exchange-sha256`, `diffie-hellman-group16-sha512`, `diffie-hellman-group18-sha512`, `diffie-hellman-group14-sha256` | `diffie-hellman-group-exchange-sha1`, `diffie-hellman-group14-sha1`, `diffie-hellman-group1-sha1` |
+| Host key | `ssh-ed25519`, `ecdsa-sha2-nistp256`/`384`/`521`, `rsa-sha2-512`, `rsa-sha2-256` | `ssh-rsa` (SHA-1), `ssh-dss` |
+| Cipher | `aes128-gcm@openssh.com`, `aes256-gcm@openssh.com`, `chacha20-poly1305@openssh.com`, `aes128-ctr`, `aes192-ctr`, `aes256-ctr` | `aes256-cbc`, `aes192-cbc`, `aes128-cbc`, `3des-cbc` |
+| MAC | `hmac-sha2-256`, `hmac-sha2-512`, `hmac-sha1`, each also as `-etm@openssh.com` | `hmac-md5` |
+
+Not offered at all: the post-quantum key exchanges of OpenSSH 9 and later (`sntrup761x25519-sha512`,
+`mlkem768x25519-sha256`), which the library does not have; compression; and SFTP versions other than 3, the version
+OpenSSH and nearly every other server speaks. A server that shares no algorithm fails at start with
+`no matching key exchange algorithm` (or cipher, host key, MAC); set `LEGACY_ALGORITHMS=true` only for a server that
+cannot be brought up to date, since these algorithms no longer protect against an attacker in the network path.
+
 ## Query options and parameters
 
 | Type | `params` | `options` |
@@ -233,3 +315,4 @@ with `ALLOW=POST /service` and, where the API needs it, `ALLOW_HEADERS=soapactio
 | `redis` | not used | `values` (with `SCAN`: fetch type, TTL and value of every key) |
 | `kim` | not used; literals go into the query (`PreciseNumber(1.25)`, `Instant(…)`) | `snapshotId` (read at this snapshot) |
 | `rest` | not used; the request is the query | none |
+| `sftp` | not used | none |

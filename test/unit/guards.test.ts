@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
 import { before, describe, it } from 'node:test';
-import { QueryRejectedError } from '../../src/core/errors.ts';
+import { QueryRejectedError, WireGuardError } from '../../src/core/errors.ts';
 import { isAllowedCosmosRequest } from '../../src/sources/cosmos/guard.ts';
 import { isAllowedKimRequest } from '../../src/sources/kim/client.ts';
 import { analyzeKimQuery, lexKim } from '../../src/sources/kim/guard.ts';
@@ -16,6 +17,8 @@ import {
     type RestRequest,
     rejectionOf,
 } from '../../src/sources/rest/guard.ts';
+import { isAllowedSftpPacket, writeSftpPacket } from '../../src/sources/sftp/protocol.ts';
+import { guardSshProtocol, hostKeyFingerprint, isHostKeyFingerprint } from '../../src/sources/ssh/guard.ts';
 
 describe('postgres syntax-tree guard', () => {
     before(() => ensureParser());
@@ -547,6 +550,195 @@ describe('rest request allowlist', () => {
             'GET https://u@h/a',
         ]) {
             assert.throws(() => compileRules(base, [rule]), /ALLOW rule/, rule);
+        }
+    });
+});
+
+describe('sftp request allowlist', () => {
+    const uint32 = (value: number): Buffer => {
+        const bytes = Buffer.alloc(4);
+        bytes.writeUInt32BE(value);
+        return bytes;
+    };
+    const text = (value: string): Buffer => Buffer.concat([uint32(Buffer.byteLength(value)), Buffer.from(value)]);
+    /** A packet as it goes over the wire: length, type, fields. */
+    const packet = (type: number, ...fields: Buffer[]): Buffer => {
+        const body = Buffer.concat([Buffer.from([type]), ...fields]);
+        return Buffer.concat([uint32(body.length), body]);
+    };
+    const id = uint32(7);
+    const offset = Buffer.alloc(8);
+    const noAttributes = uint32(0);
+    const READ_ONLY = uint32(0x01);
+
+    it('lets the requests through that list, look and read', () => {
+        for (const [name, request] of [
+            ['INIT', packet(1, uint32(3))],
+            ['OPEN for reading', packet(3, id, text('/srv/a.csv'), READ_ONLY, noAttributes)],
+            ['CLOSE', packet(4, id, text('handle'))],
+            ['READ', packet(5, id, text('handle'), offset, uint32(32768))],
+            ['LSTAT', packet(7, id, text('/srv/a.csv'))],
+            ['FSTAT', packet(8, id, text('handle'))],
+            ['OPENDIR', packet(11, id, text('/srv'))],
+            ['READDIR', packet(12, id, text('handle'))],
+            ['REALPATH', packet(16, id, text('/srv/Aufträge März.csv'))],
+        ] as const) {
+            assert.equal(isAllowedSftpPacket(request), true, name);
+        }
+    });
+
+    it('rejects every request that writes, and every form it does not know', () => {
+        const path = text('/srv/a.csv');
+        for (const [name, request] of [
+            ['OPEN for writing', packet(3, id, path, uint32(0x02), noAttributes)],
+            ['OPEN for reading and writing', packet(3, id, path, uint32(0x03), noAttributes)],
+            ['OPEN that appends', packet(3, id, path, uint32(0x05), noAttributes)],
+            ['OPEN that creates', packet(3, id, path, uint32(0x09), noAttributes)],
+            ['OPEN that truncates', packet(3, id, path, uint32(0x11), noAttributes)],
+            ['OPEN that sets a mode', packet(3, id, path, READ_ONLY, uint32(0x04), uint32(0o777))],
+            ['OPEN without flags', packet(3, id, path)],
+            ['WRITE', packet(6, id, text('handle'), offset, text('evil'))],
+            ['SETSTAT', packet(9, id, path, uint32(0x04), uint32(0o777))],
+            ['SETSTAT without attributes', packet(9, id, path)],
+            ['FSETSTAT', packet(10, id, text('handle'), uint32(0x01), Buffer.alloc(8))],
+            ['REMOVE', packet(13, id, path)],
+            ['MKDIR', packet(14, id, text('/srv/evil'), noAttributes)],
+            ['RMDIR', packet(15, id, text('/srv/inbound'))],
+            ['STAT, which the client has no use for', packet(17, id, path)],
+            ['RENAME', packet(18, id, path, text('/srv/b.csv'))],
+            ['READLINK', packet(19, id, path)],
+            ['SYMLINK', packet(20, id, path, text('/srv/link'))],
+            ['posix-rename', packet(200, id, text('posix-rename@openssh.com'), path, text('/srv/b.csv'))],
+            ['hardlink', packet(200, id, text('hardlink@openssh.com'), path, text('/srv/b.csv'))],
+            ['fsync', packet(200, id, text('fsync@openssh.com'), text('handle'))],
+            ['an extension that only reads', packet(200, id, text('statvfs@openssh.com'), path)],
+            ['INIT for another version', packet(1, uint32(6))],
+            ['INIT with extensions', packet(1, uint32(3), text('x'), text('1'))],
+            ['a type that does not exist', packet(99, id, path)],
+            ['LSTAT with a second field', packet(7, id, path, uint32(0))],
+            ['READ without a length', packet(5, id, text('handle'), offset)],
+            ['two requests in one', Buffer.concat([packet(7, id, path), packet(13, id, path)])],
+            ['a string longer than its packet', packet(7, id, uint32(4096), Buffer.from('/srv'))],
+            ['a wrong length', Buffer.concat([uint32(99), Buffer.from([7]), id, path])],
+            ['half a request', packet(7, id, path).subarray(0, 9)],
+            ['nothing', Buffer.alloc(0)],
+            ['a request larger than any of its own', packet(7, id, text('a'.repeat(70_000)))],
+        ] as const) {
+            assert.equal(isAllowedSftpPacket(request), false, name);
+        }
+    });
+
+    it('sends nothing that is not on the list', () => {
+        const sent: Buffer[] = [];
+        const stream = { write: (chunk: Buffer) => sent.push(chunk) } as unknown as import('node:stream').Duplex;
+        writeSftpPacket('exchange', stream, packet(7, id, text('/srv/a.csv')));
+        assert.throws(() => writeSftpPacket('exchange', stream, packet(13, id, text('/srv/a.csv'))), WireGuardError);
+        assert.throws(() => writeSftpPacket('exchange', stream, Buffer.alloc(2)), WireGuardError);
+        assert.equal(sent.length, 1);
+    });
+});
+
+describe('ssh wire guard', () => {
+    /** Stands in for the library's protocol object: every method records that its message was sent. */
+    class Protocol {
+        readonly sent: string[] = [];
+        /** A callback the library keeps on the object: not a message, so not the guard's business. */
+        onWrite = (): void => undefined;
+
+        #send(name: string): void {
+            this.sent.push(name);
+        }
+        session(): void {
+            this.#send('session');
+        }
+        subsystem(_channel: number, _name: string, _wantReply: boolean): void {
+            this.#send('subsystem');
+        }
+        directTcpip(_channel: number, _window: number, _packetSize: number, _target: object): void {
+            this.#send('directTcpip');
+        }
+        channelData(_channel: number, _data: Buffer): void {
+            this.#send('channelData');
+        }
+        channelClose(): void {
+            this.#send('channelClose');
+        }
+        exec(): void {
+            this.#send('exec');
+        }
+        somethingNew(): void {
+            this.#send('somethingNew');
+        }
+    }
+    const lstat = Buffer.from('0000000a070000000100000001 2e'.replaceAll(' ', ''), 'hex');
+    const remove = Buffer.from('0000000a0d0000000100000001 2e'.replaceAll(' ', ''), 'hex');
+
+    it('lets an sftp connection open the sftp subsystem, send reading requests, and nothing else', () => {
+        const protocol = new Protocol();
+        guardSshProtocol('exchange', protocol);
+        protocol.session();
+        protocol.subsystem(0, 'sftp', true);
+        protocol.channelData(0, lstat);
+        protocol.channelClose();
+        assert.deepEqual(protocol.sent, ['session', 'subsystem', 'channelData', 'channelClose']);
+        for (const attempt of [
+            () => protocol.subsystem(0, 'netconf', true),
+            () => protocol.exec(),
+            () => protocol.directTcpip(0, 1, 1, { dstIP: 'db.example.com', dstPort: 5432 }),
+            () => protocol.channelData(0, remove),
+            () => protocol.channelData(0, lstat.subarray(0, 8)),
+            () => protocol.channelData(0, 'rm -rf /\n' as unknown as Buffer),
+            () => protocol.somethingNew(),
+        ]) {
+            assert.throws(attempt, WireGuardError);
+        }
+        assert.equal(protocol.sent.length, 4);
+        assert.equal(typeof protocol.onWrite, 'function');
+        // the guard cannot be taken off again
+        assert.throws(() => Object.assign(protocol, { exec: Protocol.prototype.exec }), TypeError);
+    });
+
+    it("blocks every message of the library's protocol that starts or changes something at the server", () => {
+        const library: { prototype: object } = createRequire(import.meta.url)('ssh2/lib/protocol/Protocol.js');
+        const protocol = Object.create(library.prototype) as Record<string, (...args: unknown[]) => unknown>;
+        guardSshProtocol('exchange', protocol);
+        for (const name of [
+            'exec',
+            'shell',
+            'pty',
+            'env',
+            'signal',
+            'windowChange',
+            'x11Forward',
+            'openssh_agentForward',
+            'tcpipForward',
+            'cancelTcpipForward',
+            'directTcpip',
+            'forwardedTcpip',
+            'openssh_streamLocalForward',
+            'openssh_cancelStreamLocalForward',
+            'openssh_directStreamLocal',
+            'openssh_noMoreSessions',
+            'channelExtData',
+            'authHostbased',
+        ]) {
+            assert.equal(typeof Object.getPrototypeOf(protocol)[name], 'function', `the library has no ${name}`);
+            assert.throws(() => protocol[name]?.(0, 'x', true), WireGuardError, name);
+        }
+    });
+
+    it('tells a fingerprint from other text', () => {
+        const fingerprint = hostKeyFingerprint(Buffer.from('a host key'));
+        assert.match(fingerprint, /^SHA256:[A-Za-z0-9+/]{43}$/);
+        assert.equal(isHostKeyFingerprint(fingerprint), true);
+        for (const other of [
+            `${fingerprint}=`,
+            fingerprint.slice(7),
+            'MD5:aa:bb',
+            `sha256:${fingerprint.slice(7)}`,
+            '',
+        ]) {
+            assert.equal(isHostKeyFingerprint(other), false, other);
         }
     });
 });

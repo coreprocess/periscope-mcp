@@ -249,7 +249,7 @@ export const createMcpServer = (context: ToolContext): McpServer => {
         {
             title: 'Read a window of a result',
             description:
-                'Returns one window of a result inline: rows (offset, limit, optional columns), or for blob results the content of a ' +
+                'Returns one window of a result inline: rows (offset, limit, optional columns), or for results that reference files the content of a ' +
                 'referenced text file by line range (file, lineOffset, lineLimit) or an image (file). Long values are truncated; downloads keep full values. ' +
                 "To download a referenced file, append its `file` value verbatim (already URL-encoded) to the manifest URL's directory.",
             inputSchema: z.object({
