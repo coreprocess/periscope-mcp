@@ -7,7 +7,7 @@ import { VERSION } from '../core/version.ts';
 import { readFileWindow } from '../results/file-window.ts';
 import { decodeFileReference } from '../results/files.ts';
 import { type Caller, MAX_WAIT_MS, type ResultSnapshot } from '../results/service.ts';
-import { downloadBase, LOCAL_CALLER, requireSource, type ToolContext } from './context.ts';
+import { downloadBase, LOCAL_CALLER, mayUse, requireSource, type ToolContext } from './context.ts';
 
 const SCHEMA_INLINE_COLUMNS = 200;
 const DESCRIBE_TIMEOUT_MS = 45_000;
@@ -43,9 +43,16 @@ const callerOf = (context: ToolContext, ctx: ServerContext): Caller => {
     return { oid: claims.oid, name: claims.name, roles: new Set(claims.roles) };
 };
 
-const sourceOfResult = async (context: ToolContext, resultId: string): Promise<ResultSnapshot> => {
+/**
+ * A result, for a caller who may use its source. To anyone else it does not exist: results are shared among those
+ * who could have run the query (concept §7.3).
+ */
+const sourceOfResult = async (context: ToolContext, caller: Caller, resultId: string): Promise<ResultSnapshot> => {
     const snapshot = await context.service.snapshot(resultId);
-    requireSource(context, snapshot.manifest.source);
+    const source = context.registry.configs().find((config) => config.name === snapshot.manifest.source);
+    if (!source || !mayUse(caller, source)) {
+        throw new PeriscopeError('not_found', `Unknown or deleted result '${resultId}'`);
+    }
     return snapshot;
 };
 
@@ -115,7 +122,8 @@ export const createMcpServer = (context: ToolContext): McpServer => {
             try {
                 context.registry.retryDue();
                 await context.registry.settle(20_000);
-                const sources = context.registry.configs().map((config) => {
+                const visible = context.registry.configs().filter((config) => mayUse(caller, config));
+                const sources = visible.map((config) => {
                     const status = context.registry.status(config.name);
                     const adapter = context.registry.peek(config.name);
                     return {
@@ -156,7 +164,7 @@ export const createMcpServer = (context: ToolContext): McpServer => {
         async ({ source, path, filter }, ctx) => {
             const caller = callerOf(context, ctx);
             try {
-                requireSource(context, source);
+                requireSource(context, caller, source);
                 const adapter = await context.registry.get(source);
                 const result = await withTimeout(adapter.describe(path, filter), DESCRIBE_TIMEOUT_MS, 'describe');
                 audit(context, caller, 'describe', { source, path });
@@ -188,7 +196,7 @@ export const createMcpServer = (context: ToolContext): McpServer => {
         async ({ source, query, params, options }, ctx) => {
             const caller = callerOf(context, ctx);
             try {
-                requireSource(context, source);
+                requireSource(context, caller, source);
                 const adapter = await context.registry.get(source);
                 // guards reject with their own errors; anything else (e.g. a connection timeout) is the source's
                 const prepared = await adapter.validate(query, params, options ?? {}).catch((error: unknown) => {
@@ -229,7 +237,7 @@ export const createMcpServer = (context: ToolContext): McpServer => {
         async ({ resultId, wait }, ctx) => {
             const caller = callerOf(context, ctx);
             try {
-                await sourceOfResult(context, resultId);
+                await sourceOfResult(context, caller, resultId);
                 const snapshot = await context.service.snapshot(resultId, (wait ?? 0) * 1000);
                 const described = describeResult(context, caller, snapshot);
                 audit(context, caller, 'get_result', {
@@ -269,7 +277,7 @@ export const createMcpServer = (context: ToolContext): McpServer => {
         async ({ resultId, offset, limit, columns, file, lineOffset, lineLimit }, ctx) => {
             const caller = callerOf(context, ctx);
             try {
-                const { manifest } = await sourceOfResult(context, resultId);
+                const { manifest } = await sourceOfResult(context, caller, resultId);
                 if (!file) {
                     const window = await context.service.readRows(resultId, offset ?? 0, limit ?? 100, columns);
                     audit(context, caller, 'read_result', {
@@ -320,7 +328,7 @@ export const createMcpServer = (context: ToolContext): McpServer => {
         async ({ resultId }, ctx) => {
             const caller = callerOf(context, ctx);
             try {
-                await sourceOfResult(context, resultId);
+                await sourceOfResult(context, caller, resultId);
                 const snapshot = await context.service.cancel(resultId);
                 audit(context, caller, 'cancel_query', { resultId, status: snapshot.manifest.status });
                 return json(describeResult(context, caller, snapshot));

@@ -176,6 +176,27 @@ describe('source configuration', () => {
         assert.ok(rest({ ...scope, BASE_URL: 'http://localhost:8080' }));
     });
 
+    it('parses the roles of a source and whether a log analytics source may leave its workspace', () => {
+        const logs = (keys: Record<string, string>) => {
+            const env: Record<string, string> = { PERISCOPE_SOURCE_N: '1' };
+            const all = { NAME: 'logs', TYPE: 'loganalytics', WORKSPACE_ID: 'ws', ...keys };
+            for (const [key, value] of Object.entries(all)) env[`PERISCOPE_SOURCE_0_${key}`] = value;
+            return parseSources(env, defaults)[0];
+        };
+        const open = logs({});
+        assert.ok(open?.type === 'loganalytics');
+        assert.deepEqual([open.roles, open.allowCrossResource], [[], true]);
+        const assigned = logs({ ROLES: 'Periscope.Operations, Periscope.Finance', ALLOW_CROSS_RESOURCE: 'false' });
+        assert.ok(assigned?.type === 'loganalytics');
+        assert.deepEqual(
+            [assigned.roles, assigned.allowCrossResource],
+            [['Periscope.Operations', 'Periscope.Finance'], false]
+        );
+        expectConfigError(() => logs({ ROLES: 'Periscope Operations' }), /PERISCOPE_SOURCE_0_ROLES/);
+        expectConfigError(() => logs({ ROLES: `Periscope.${'x'.repeat(120)}` }), /PERISCOPE_SOURCE_0_ROLES/);
+        expectConfigError(() => logs({ ALLOW_CROSS_RESOURCE: 'never' }), /PERISCOPE_SOURCE_0_ALLOW_CROSS_RESOURCE/);
+    });
+
     it('parses sftp sources and starts none whose server it could not tell from another', () => {
         const fingerprint = 'SHA256:Zm9yLWV4YW1wbGUtb25seS1ub3QtYS1yZWFsLWtleQo';
         const sftp = (keys: Record<string, string>) => {
@@ -329,7 +350,7 @@ describe('source configuration', () => {
                 ),
             /PERISCOPE_SOURCE_0_SAS.*unknown key/
         );
-        // per-source roles are gone: the app role opens every source
+        // the keys of the first per-source roles stay unknown: a source names its roles with ROLES
         for (const key of ['REQUIRED_ROLE', 'DOWNLOAD_ROLE']) {
             expectConfigError(
                 () =>

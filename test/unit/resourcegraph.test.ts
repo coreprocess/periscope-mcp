@@ -103,6 +103,7 @@ const configFor = (endpoint: string, subscriptions: string[] = []): ResourceGrap
     type: 'resourcegraph',
     name: 'azure',
     description: undefined,
+    roles: [],
     maxQueryDurationMs: 60_000,
     maxResultBytes: 1024 ** 3,
     subscriptions,

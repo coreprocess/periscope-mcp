@@ -6,6 +6,7 @@ import { isAllowedCosmosRequest } from '../../src/sources/cosmos/guard.ts';
 import { isAllowedKimRequest } from '../../src/sources/kim/client.ts';
 import { analyzeKimQuery, lexKim } from '../../src/sources/kim/guard.ts';
 import { literalOf, nodePage, planKimQuery, recordPage } from '../../src/sources/kim/query.ts';
+import { checkOwnResourceOnly, crossResourceCall, lexKql } from '../../src/sources/loganalytics/guard.ts';
 import { checkReadOnlyStatement as checkTsql, lex as lexTsql } from '../../src/sources/mssql/lexer.ts';
 import { checkReadOnlyStatement, lex } from '../../src/sources/oracle/lexer.ts';
 import { collectReferences, ensureParser, parseReadOnlyQuery } from '../../src/sources/postgres/guard.ts';
@@ -739,6 +740,107 @@ describe('ssh wire guard', () => {
             '',
         ]) {
             assert.equal(isHostKeyFingerprint(other), false, other);
+        }
+    });
+});
+
+describe('log analytics check for queries that stay in their workspace', () => {
+    it('reads strings, comments and bracketed names', () => {
+        const values = (kql: string): string[] => lexKql(kql).map((token) => `${token.kind}:${token.value}`);
+        assert.deepEqual(values('T | where a == "x\\"y" // workspace("b")\n| take 1'), [
+            'name:T',
+            'other:|',
+            'name:where',
+            'name:a',
+            'other:=',
+            'other:=',
+            'text:x"y',
+            'other:|',
+            'name:take',
+            'other:1',
+        ]);
+        assert.deepEqual(values(`print @"a""b", @'c:\\d', h"secret"`), [
+            'name:print',
+            'other:@',
+            'text:a"b',
+            'other:,',
+            'other:@',
+            'text:c:\\d',
+            'other:,',
+            'name:h',
+            'text:secret',
+        ]);
+        assert.deepEqual(values('print ```a\n"b```, ~~~c```d~~~'), [
+            'name:print',
+            'text:a\n"b',
+            'other:,',
+            'text:c```d',
+        ]);
+    });
+
+    it('lets queries through that only name what is in the workspace', () => {
+        for (const kql of [
+            'AppRequests | where TimeGenerated > ago(1h) | summarize count() by AppRoleName',
+            'union AppTraces, AppExceptions | take 10',
+            'union withsource=_Table * | summarize rows = count() by _Table',
+            'search "workspace(" | take 5',
+            'AppTraces | where Message has "app(\'x\')" or Message == @"resource(""y"")"',
+            'AppTraces // workspace("other").AppTraces\n| take 1',
+            'AppTraces | extend app = AppRoleName, resource = _ResourceId | project app, resource, workspace = TenantId',
+            'AppTraces | where isnotempty(resource) and app in ("a", "b")',
+            "let workspaceOf = (name: string) { strcat('ws-', name) }; print workspaceOf('a')",
+            'print ```workspace("other").AppTraces```',
+            "AppTraces | project ['app'], ['resource']",
+            'AppRequests | summarize arg_max(TimeGenerated, *) by AppRoleName | extend database_name = "x"',
+        ]) {
+            assert.equal(crossResourceCall(kql), undefined, kql);
+            checkOwnResourceOnly(kql);
+        }
+    });
+
+    it('rejects every way of naming another workspace, resource or service', () => {
+        const rejected: [string, string][] = [
+            ['workspace("other").AppTraces | take 1', 'workspace'],
+            ['union AppTraces, workspace("11111111-2222-3333-4444-555555555555").AppTraces', 'workspace'],
+            ["app('billing').requests | take 1", 'app'],
+            [
+                'resource("/subscriptions/s/resourceGroups/g/providers/Microsoft.Compute/virtualMachines/v").Heartbeat',
+                'resource',
+            ],
+            ['adx("https://help.kusto.windows.net/Samples").StormEvents', 'adx'],
+            ['arg("").Resources | take 1', 'arg'],
+            ['cluster("help").database("Samples").StormEvents', 'cluster'],
+            ['database("Samples").StormEvents', 'database'],
+            ['AppTraces | join (workspace("other").AppTraces) on OperationId', 'workspace'],
+            ['let other = workspace("other").AppTraces; other | take 1', 'workspace'],
+            ['let f = () { app("billing").requests }; f()', 'app'],
+            ['WORKSPACE("other").AppTraces', 'workspace'],
+            ['workspace ("other").AppTraces', 'workspace'],
+            ['workspace\n// a comment\n("other").AppTraces', 'workspace'],
+            ['workspace\t(@"other").AppTraces', 'workspace'],
+            ["['workspace']('other').AppTraces", 'workspace'],
+            ['["app"]("billing").requests', 'app'],
+            ["[ 'resource' ] ('x').Heartbeat", 'resource'],
+            ['print "a" | union (workspace("other").AppTraces)', 'workspace'],
+            ['print x = "// not a comment" | union workspace("other").AppTraces', 'workspace'],
+            ['print x = @"a\\" | union workspace("other").AppTraces // "', 'workspace'],
+            ['print ```a``` | union workspace("other").AppTraces', 'workspace'],
+        ];
+        for (const [kql, name] of rejected) {
+            assert.equal(crossResourceCall(kql), name, kql);
+            assert.throws(() => checkOwnResourceOnly(kql), QueryRejectedError, kql);
+        }
+    });
+
+    it('rejects what it cannot read to the end', () => {
+        for (const kql of [
+            'AppTraces | where Message == "unterminated',
+            "AppTraces | where Message == 'line\nbreak'",
+            'print ```never closed',
+            'print ~~~never closed```',
+            'print @"never closed""',
+        ]) {
+            assert.throws(() => checkOwnResourceOnly(kql), QueryRejectedError, kql);
         }
     });
 });

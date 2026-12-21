@@ -60,11 +60,22 @@ The module applies this configuration. If you configure Entra by hand, the order
 1. **Set the access token version to 2 first.** Apps on v1 tokens cannot use custom HTTPS identifier URIs.
 2. **Set the Application ID URI to exactly the MCP URL:** `https://periscope.example.com/mcp`, with no trailing slash, on a verified domain. MCP clients send this URL as the `resource` parameter, and Entra accepts it only if it matches exactly.
 3. **Expose the scope `Periscope.Access`.** Clients request `https://periscope.example.com/mcp/Periscope.Access`.
-4. **Add the app role** `Periscope.Reader`, the only one; it grants access to every source. Set *assignment required* on the enterprise application and assign groups.
+4. **Add the app role** `Periscope.Reader`. Every caller needs it, and it grants access to every source that names no roles of its own; add one more app role for each role that sources name in `ROLES` ([configuration](configuration.md#access-per-source)). Set *assignment required* on the enterprise application and assign groups.
 5. **Add redirect URIs:**
    - `https://claude.ai/api/mcp/auth_callback` (web, for the claude.ai connector)
    - `http://localhost` and `http://127.0.0.1` (mobile and desktop, for Claude Code)
 6. **Grant admin consent** for the scope.
+
+**Roles per source.** To open a source only to some callers, name app roles in its `ROLES` setting and create those roles in the app registration (module: `source_roles`, a map from role value to the object IDs of its users, groups and service principals). Their holders need `Periscope.Reader` as well:
+
+```hcl
+  sources = [
+    { name = "logs", type = "loganalytics", settings = { workspace_id = "…" } },
+    { name = "ledger", type = "postgres", settings = { roles = "Periscope.Finance" }, secrets = { url = "<kv secret id>" } },
+  ]
+  readers      = [azuread_group.periscope_users.object_id]
+  source_roles = { "Periscope.Finance" = [azuread_group.finance.object_id] }
+```
 
 **Applications without a user.** A service that runs unattended can sign in as itself. Allow *Applications* as member type of the app role, and assign the role to the service's service principal or managed identity (module: `applications`). The service requests a token for `<client ID of the app registration>/.default` and sends it as bearer token; no scope is involved.
 
@@ -83,7 +94,7 @@ Periscope validates the following claims:
 One app registration per deployment:
 
 1. **Add a web redirect URI** `https://periscope.example.com/oauth/callback`. No Application ID URI and no exposed scope are needed.
-2. **Add the app role** `Periscope.Reader`, the only one; it grants access to every source. Set *assignment required* on the enterprise application and assign groups. The roles must reach the ID token, which they do for app roles assigned to users and groups.
+2. **Add the app role** `Periscope.Reader`, and one more for each role that sources name in `ROLES`, as in direct mode. Set *assignment required* on the enterprise application and assign groups. The roles must reach the ID token, which they do for app roles assigned to users and groups.
 3. **Add a credential**, preferably a **federated identity credential**, so no secret is needed (audience `api://AzureADTokenExchange` in both cases):
    - **AKS:** for Periscope's Kubernetes service account: issuer = the cluster's OIDC issuer URL, subject `system:serviceaccount:<namespace>:<service account>`. Periscope presents the token that workload identity mounts (`AZURE_FEDERATED_TOKEN_FILE`).
    - **Container Apps, App Service:** for Periscope's user-assigned managed identity: issuer `https://login.microsoftonline.com/<tenant>/v2.0`, subject = the identity's object (principal) ID. Set `PERISCOPE_AUTH_ASSERTION_IDENTITY` to the identity's client ID.

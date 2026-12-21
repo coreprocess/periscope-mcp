@@ -19,7 +19,7 @@ All configuration comes from environment variables. For local use, `--env-file <
 | `PERISCOPE_AUTH_REDIRECT_URIS` | `https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback` | `entra-broker`: HTTPS redirect URIs MCP clients may register; loopback (`http://localhost`, `127.0.0.1`, `[::1]`, any port) is always allowed |
 | `PERISCOPE_AUTH_ACCESS_TOKEN_TTL` | `PT1H` | `entra-broker`: access token lifetime; roles are re-read from Entra at every refresh |
 | `PERISCOPE_AUTH_SESSION_TTL` | `P30D` | `entra-broker`: refresh token lifetime, after which users sign in again |
-| `PERISCOPE_AUTH_REQUIRED_ROLE` | `Periscope.Reader` | The one app role: it grants access to every source, including downloads |
+| `PERISCOPE_AUTH_REQUIRED_ROLE` | `Periscope.Reader` | The app role every caller needs. It opens the server and every source that names no `ROLES` of its own, including downloads |
 | `PERISCOPE_AUTH_SCOPE` | `Periscope.Access` | `entra`: name of the delegated scope; clients request `<public url>/mcp/<scope>`. Applications that sign in without a user need only the app role |
 | `PERISCOPE_AUTH_ISSUER` | `https://login.microsoftonline.com/<tenant>/v2.0` | Entra issuer; `entra-broker` reads its endpoints from the issuer's discovery document (override for sovereign clouds or tests) |
 | `PERISCOPE_AUTH_JWKS_URI` | `https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys` | Signing keys (override for sovereign clouds or tests) |
@@ -60,10 +60,40 @@ Keys for every source:
 | Key | Description |
 |---|---|
 | `DESCRIPTION` | Shown to the agent in `list_sources`; describe what the data is |
+| `ROLES` | App roles, comma-separated: only callers who hold one of them see and use the source. Default: none, every caller may (see *Access per source* below) |
 | `MAX_QUERY_DURATION` | ISO 8601 duration, overrides the global default. For sources queried over HTTP (`loganalytics`, `resourcegraph`, `kim`, `rest`) it is also how long Periscope waits for an answer; Log Analytics itself ends a query after ten minutes |
 | `MAX_RESULT_BYTES` | Overrides the global default |
 
 `AUTH=azure` uses `DefaultAzureCredential`: the managed identity in Azure, `az login` locally.
+
+### Access per source
+
+Every caller needs the app role `PERISCOPE_AUTH_REQUIRED_ROLE`. Without further settings that role opens every
+source, as it always did. A source that names `ROLES` is open only to callers who hold one of those roles as well:
+
+```bash
+PERISCOPE_SOURCE_0_NAME=shop                # no ROLES: every caller
+PERISCOPE_SOURCE_1_NAME=ledger
+PERISCOPE_SOURCE_1_ROLES=Periscope.Finance  # only callers with this app role
+PERISCOPE_SOURCE_2_NAME=payroll
+PERISCOPE_SOURCE_2_ROLES=Periscope.Finance, Periscope.Audit   # callers with either
+```
+
+- The roles are app roles of Periscope's app registration, assigned to users, groups or applications in Entra like
+  the required role (the Terraform module creates them from `source_roles`). To group sources, give them the same
+  role. A role value has no blanks and at most 120 characters.
+- To a caller without the role the source does not exist: `list_sources` leaves it out, `describe` and `query`
+  answer `unknown_source`, and its results answer like results that do not exist, whoever started them. Among the
+  callers who may use a source, results stay shared.
+- Roles are read from the token on every call. A role taken away is gone with the caller's next token (within the
+  access token lifetime); a download URL issued before stays valid until it expires (`PERISCOPE_DOWNLOAD_URL_TTL`).
+- Without sign-in (`stdio`, or `PERISCOPE_AUTH_MODE=none` on localhost) there are no roles, and the local user sees
+  every source.
+- The roles decide who may ask Periscope, not what Periscope's own identity can reach. Two sources that the same
+  credential can read both stay apart only as far as their queries do: a `loganalytics` source reaches other
+  workspaces through `workspace()` unless `ALLOW_CROSS_RESOURCE=false`, a SQL source other databases of its server
+  through three-part names unless the login may not. Give sources of different audiences credentials of their own
+  where the source type has them.
 
 ### `postgres`
 
@@ -128,9 +158,15 @@ SQL Server 2017+, Azure SQL Database and Azure SQL Managed Instance.
 | `WORKSPACE_ID` | Log Analytics workspace (customer) ID |
 | `RESOURCE_ID` | Alternative: an Application Insights resource ID; queries are scoped to it and classic table names work |
 | `DEFAULT_TIMESPAN` | Default `P1D` |
+| `ALLOW_CROSS_RESOURCE` | `false`: reject queries that name another workspace, resource or service: `workspace()`, `app()`, `resource()`, `adx()`, `arg()`, `cluster()`, `database()`. Default `true`, where the identity's role assignments alone decide what a query reaches |
 | `ENDPOINT` | Default `https://api.loganalytics.io` (other clouds) |
 
 Authentication is always Entra (`DefaultAzureCredential`) with the role *Log Analytics Reader*.
+
+Periscope's identity usually reads several workspaces, and a KQL query can name any of them. Set
+`ALLOW_CROSS_RESOURCE=false` on a source whose callers must not get from it to the others, in particular together
+with `ROLES`. The check reads the query text; it does not see into functions saved in the workspace, so a saved
+function that itself names another workspace still reaches it.
 
 ### `resourcegraph`
 

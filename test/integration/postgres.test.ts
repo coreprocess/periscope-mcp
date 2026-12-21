@@ -91,6 +91,7 @@ describe('postgres source', () => {
             type: 'postgres',
             name: 'pg',
             description: undefined,
+            roles: [],
             maxQueryDurationMs: 60_000,
             maxResultBytes: 1024 ** 3,
             url: `postgres://app:app@${container.getHost()}:${container.getMappedPort(5432)}/postgres`,

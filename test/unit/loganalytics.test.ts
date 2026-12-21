@@ -97,11 +97,13 @@ describe('log analytics source', () => {
             type: 'loganalytics',
             name: 'logs',
             description: undefined,
+            roles: [],
             maxQueryDurationMs: 60_000,
             maxResultBytes: 1024 ** 3,
             workspaceId: 'ws1',
             resourceId: undefined,
             defaultTimespan: 'PT1H',
+            allowCrossResource: true,
             endpoint: mock.url,
         };
         adapter = new LogAnalyticsAdapter(config, { tokenProvider: async () => 'test-token' });
@@ -132,6 +134,30 @@ describe('log analytics source', () => {
 
     it('rejects control commands', async () => {
         await assert.rejects(adapter.validate('.drop table AppTraces', null, {}), QueryRejectedError);
+    });
+
+    it('stays in its workspace when told to, and sends nothing that names another', async () => {
+        const confined = new LogAnalyticsAdapter(
+            { ...adapter.config, allowCrossResource: false },
+            { tokenProvider: async () => 'test-token' }
+        );
+        const sent = mock.requests.length;
+        for (const kql of [
+            'workspace("other").AppTraces | take 1',
+            'union AppTraces, app("billing").traces',
+            "AppTraces | join (['resource']('/subscriptions/s').Heartbeat) on Computer",
+            'arg("").Resources',
+            'AppTraces | where Message == "unterminated',
+        ]) {
+            await assert.rejects(confined.validate(kql, undefined, {}), { code: 'query_rejected' }, kql);
+        }
+        const prepared = await confined.validate('AppTraces | where Message has "workspace(" | take 1', undefined, {});
+        assert.equal(prepared.query, 'AppTraces | where Message has "workspace(" | take 1');
+        assert.equal(mock.requests.length, sent);
+        assert.ok(confined.info().dialectHints.some((hint) => /stay in this workspace/.test(hint)));
+        // as before for a source that is not told to
+        await adapter.validate('workspace("other").AppTraces | take 1', undefined, {});
+        await confined.close();
     });
 
     it('maps KQL types and splits large row-level queries into time windows', async () => {

@@ -62,6 +62,7 @@ describe('cosmos source', () => {
             type: 'cosmos',
             name: 'docs',
             description: undefined,
+            roles: [],
             maxQueryDurationMs: 60_000,
             maxResultBytes: 1024 ** 3,
             endpoint,

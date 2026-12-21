@@ -16,6 +16,7 @@ import type {
 } from '../adapter.ts';
 import { parseOptions, remaining } from '../common.ts';
 import { createSourceHttp, type SourceHttp } from '../http.ts';
+import { checkOwnResourceOnly } from './guard.ts';
 
 /**
  * Log Analytics (and workspace-based Application Insights) through the query REST API.
@@ -200,6 +201,11 @@ export class LogAnalyticsAdapter implements SourceAdapter {
                     : 'Workspace tables for Application Insights: AppRequests, AppDependencies, AppTraces, AppExceptions, AppEvents, AppMetrics.',
                 'A single query returns at most ~500k rows / ~100 MB. Row-level queries larger than that are split into time windows automatically; aggregate first otherwise.',
                 'Control commands (starting with ".") are not available.',
+                ...(this.config.allowCrossResource
+                    ? []
+                    : [
+                          'Queries stay in this workspace or resource: workspace(), app(), resource(), adx() and arg() are rejected.',
+                      ]),
             ],
             options: {
                 timespan: 'ISO 8601 duration (P7D, PT6H) or interval (2026-01-01T00:00:00Z/2026-01-02T00:00:00Z)',
@@ -220,6 +226,7 @@ export class LogAnalyticsAdapter implements SourceAdapter {
         const trimmed = query.trim();
         if (!trimmed) throw new PeriscopeError('invalid_argument', 'query must not be empty');
         if (trimmed.startsWith('.')) throw new QueryRejectedError('Control commands are not allowed');
+        if (!this.config.allowCrossResource) checkOwnResourceOnly(trimmed);
         const timespan = opts.timespan ?? this.config.defaultTimespan;
         resolveTimespan(timespan);
         return { query: trimmed, params: null, options: { ...opts, timespan } };

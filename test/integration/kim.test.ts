@@ -265,6 +265,7 @@ describe('kim source (mock API)', () => {
             type: 'kim',
             name: 'app',
             description: undefined,
+            roles: [],
             maxQueryDurationMs: 60_000,
             maxResultBytes: 1024 ** 3,
             url: mock.origin,

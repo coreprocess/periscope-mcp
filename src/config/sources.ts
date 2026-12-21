@@ -43,9 +43,16 @@ const list = z.string().transform((v) =>
 );
 const auth = z.enum(['azure']);
 
+/** Values of app roles: what Entra accepts for them, which has no blanks. */
+const roles = list.refine(
+    (values) => values.every((value) => /^[A-Za-z0-9!#$%&'()*+\-./:;<=>?@[\]^_`{|}~]{1,120}$/.test(value)),
+    'must be app role values, separated by commas'
+);
+
 const common = {
     NAME: z.string().regex(/^[a-z0-9_-]{1,64}$/, 'must match [a-z0-9_-]{1,64}'),
     DESCRIPTION: z.string().optional(),
+    ROLES: roles.optional(),
     MAX_QUERY_DURATION: duration.optional(),
     MAX_RESULT_BYTES: positiveInt.optional(),
 };
@@ -121,6 +128,7 @@ const schemas = {
         RESOURCE_ID: z.string().startsWith('/').optional(),
         AUTH: auth.optional(),
         DEFAULT_TIMESPAN: z.string().optional(),
+        ALLOW_CROSS_RESOURCE: bool.optional(),
         ENDPOINT: z.string().url().optional(),
     }),
     resourcegraph: z.object({
@@ -211,6 +219,8 @@ interface CommonSourceConfig {
     index: number;
     name: string;
     description: string | undefined;
+    /** App roles of which a caller needs one to see and use the source; empty: every caller may (concept §7.3). */
+    roles: string[];
     maxQueryDurationMs: number;
     maxResultBytes: number;
 }
@@ -278,6 +288,8 @@ export interface LogAnalyticsSourceConfig extends CommonSourceConfig {
     workspaceId: string | undefined;
     resourceId: string | undefined;
     defaultTimespan: string;
+    /** Whether a query may name other workspaces and resources (`workspace()`, `app()`, …). */
+    allowCrossResource: boolean;
     endpoint: string;
 }
 
@@ -363,6 +375,7 @@ const commonFields = (index: number, raw: Raw<SourceType>, defaults: SourceDefau
     index,
     name: raw.NAME,
     description: raw.DESCRIPTION,
+    roles: raw.ROLES ?? [],
     maxQueryDurationMs: raw.MAX_QUERY_DURATION ?? defaults.maxQueryDurationMs,
     maxResultBytes: raw.MAX_RESULT_BYTES ?? defaults.maxResultBytes,
 });
@@ -569,6 +582,7 @@ export const buildSourceConfig = (
                 type: 'loganalytics',
                 workspaceId: r.WORKSPACE_ID,
                 resourceId: r.RESOURCE_ID,
+                allowCrossResource: r.ALLOW_CROSS_RESOURCE ?? true,
                 defaultTimespan: timespan,
                 endpoint: (r.ENDPOINT ?? 'https://api.loganalytics.io').replace(/\/+$/, ''),
             };

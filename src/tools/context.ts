@@ -20,10 +20,20 @@ export interface ToolContext {
 /** Callers without a token (stdio, or http with auth disabled on localhost) hold every role. */
 export const LOCAL_CALLER: Caller = { oid: 'local', name: 'local user', roles: new Set(['*']) };
 
-/** Access is all or nothing: the app role (PERISCOPE_AUTH_REQUIRED_ROLE) opens every source. */
-export const requireSource = (context: ToolContext, name: string): SourceConfig => {
+/**
+ * Whether a caller may see and use a source (concept §7.3). The app role that opens the server
+ * (PERISCOPE_AUTH_REQUIRED_ROLE) opens every source that names no roles of its own; a source with `ROLES` needs one
+ * of them as well.
+ */
+export const mayUse = (caller: Caller, source: SourceConfig): boolean =>
+    source.roles.length === 0 || caller.roles.has('*') || source.roles.some((role) => caller.roles.has(role));
+
+/** The source of that name, if the caller may use it. One it may not use is as unknown to it as one that is not there. */
+export const requireSource = (context: ToolContext, caller: Caller, name: string): SourceConfig => {
     const source = context.registry.configs().find((c) => c.name === name);
-    if (!source) throw new PeriscopeError('unknown_source', `Unknown source '${name}'; call list_sources`);
+    if (!source || !mayUse(caller, source)) {
+        throw new PeriscopeError('unknown_source', `Unknown source '${name}'; call list_sources`);
+    }
     return source;
 };
 

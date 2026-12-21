@@ -136,6 +136,16 @@ variable "applications" {
   default     = []
 }
 
+variable "source_roles" {
+  description = <<-EOT
+    Further app roles, for sources that name them in their ROLES setting: role value => object IDs of the users,
+    groups or service principals that get the role. Only holders of such a role see the source; they need
+    Periscope.Reader as well (readers or applications).
+  EOT
+  type        = map(list(string))
+  default     = {}
+}
+
 variable "create_connector_secret" {
   description = "Create a client secret for the claude.ai custom connector (confidential client)."
   type        = bool

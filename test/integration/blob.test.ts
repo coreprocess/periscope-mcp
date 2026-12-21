@@ -56,6 +56,7 @@ describe('blob source', () => {
             type: 'blob',
             name: 'files',
             description: undefined,
+            roles: [],
             maxQueryDurationMs: 60_000,
             maxResultBytes: 1024 ** 3,
             connectionString,

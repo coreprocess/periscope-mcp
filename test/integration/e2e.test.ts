@@ -94,12 +94,18 @@ describe('end to end (http + entra auth, stdio)', () => {
         const port = await freePort();
         base = `http://127.0.0.1:${port}`;
         sourceEnv = {
-            PERISCOPE_SOURCE_N: '1',
+            PERISCOPE_SOURCE_N: '2',
             PERISCOPE_SOURCE_0_NAME: 'shop',
             PERISCOPE_SOURCE_0_TYPE: 'postgres',
             PERISCOPE_SOURCE_0_URL: url,
             PERISCOPE_SOURCE_0_SSL: 'disable',
             PERISCOPE_SOURCE_0_DESCRIPTION: 'Shop items',
+            PERISCOPE_SOURCE_1_NAME: 'ledger',
+            PERISCOPE_SOURCE_1_TYPE: 'postgres',
+            PERISCOPE_SOURCE_1_URL: url,
+            PERISCOPE_SOURCE_1_SSL: 'disable',
+            PERISCOPE_SOURCE_1_DESCRIPTION: 'The same items, for those who keep the books',
+            PERISCOPE_SOURCE_1_ROLES: 'Periscope.Finance, Periscope.Audit',
         };
         periscope = spawn(process.execPath, ['src/index.ts'], {
             env: {
@@ -294,6 +300,59 @@ describe('end to end (http + entra auth, stdio)', () => {
         await client.close();
     });
 
+    it('shows a source with roles only to callers who hold one of them, and its results too', async () => {
+        const reader = await connect(await mint());
+        const finance = await connect(await mint({ oid: 'user-2', roles: ['Periscope.Reader', 'Periscope.Finance'] }));
+        const auditor = await connect(await mint({ oid: 'user-3', roles: ['Periscope.Audit', 'Periscope.Reader'] }));
+        const namesOf = async (client: Client): Promise<string[]> =>
+            (
+                text(await client.callTool({ name: 'list_sources', arguments: {} })) as { sources: { name: string }[] }
+            ).sources.map((source) => source.name);
+        const codeOf = async (client: Client, name: string, args: Record<string, unknown>): Promise<string> => {
+            const result = await client.callTool({ name, arguments: args });
+            return result.isError ? (text(result).error as { code: string }).code : 'ok';
+        };
+        assert.deepEqual(await namesOf(reader), ['shop']);
+        assert.deepEqual(await namesOf(finance), ['shop', 'ledger']);
+        assert.deepEqual(await namesOf(auditor), ['shop', 'ledger']);
+
+        // to a caller without the role the source is as unknown as one that does not exist
+        const query = { source: 'ledger', query: 'SELECT id FROM items WHERE id <= 3 ORDER BY id' };
+        assert.equal(await codeOf(reader, 'query', query), 'unknown_source');
+        assert.equal(await codeOf(reader, 'describe', { source: 'ledger' }), 'unknown_source');
+        assert.equal(await codeOf(reader, 'describe', { source: 'nope' }), 'unknown_source');
+        assert.equal(await codeOf(finance, 'describe', { source: 'ledger' }), 'ok');
+
+        const { resultId } = text(await finance.callTool({ name: 'query', arguments: query })) as { resultId: string };
+        let result = text(await finance.callTool({ name: 'get_result', arguments: { resultId, wait: 10 } }));
+        while (result.status === 'running' || result.status === 'queued') {
+            result = text(await finance.callTool({ name: 'get_result', arguments: { resultId, wait: 10 } }));
+        }
+        assert.equal(result.status, 'succeeded', JSON.stringify(result.error));
+
+        // a result belongs to everyone who may use its source, and to nobody else
+        const rows = text(await auditor.callTool({ name: 'read_result', arguments: { resultId } }));
+        assert.deepEqual(rows.rows, [[1], [2], [3]]);
+        for (const tool of ['get_result', 'read_result', 'cancel_query']) {
+            assert.equal(await codeOf(reader, tool, { resultId }), 'not_found', tool);
+            assert.equal(await codeOf(finance, tool, { resultId }), 'ok', tool);
+        }
+        const missing = await reader.callTool({
+            name: 'get_result',
+            arguments: { resultId: resultId.replace(/.$/, '0') },
+        });
+        const hidden = await reader.callTool({ name: 'get_result', arguments: { resultId } });
+        assert.equal(
+            (text(hidden).error as { message: string }).message.replace(resultId, ''),
+            (text(missing).error as { message: string }).message.replace(resultId.replace(/.$/, '0'), ''),
+            'a result of a hidden source must look like one that does not exist'
+        );
+        // results of a source without roles stay shared among all callers
+        const shared = text(await finance.callTool({ name: 'query', arguments: { ...query, source: 'shop' } }));
+        assert.equal(await codeOf(reader, 'get_result', { resultId: shared.resultId, wait: 10 }), 'ok');
+        await Promise.all([reader.close(), finance.close(), auditor.close()]);
+    });
+
     it('works over stdio with a local download endpoint', async () => {
         const client = new Client({ name: 'e2e-stdio', version: '1.0.0' });
         await client.connect(
@@ -316,7 +375,8 @@ describe('end to end (http + entra auth, stdio)', () => {
             const sources = text(await client.callTool({ name: 'list_sources', arguments: {} })) as {
                 sources: unknown[];
             };
-            assert.equal(sources.sources.length, 1);
+            // without sign-in there are no roles to tell callers apart: the local user sees every source
+            assert.equal(sources.sources.length, 2);
             const started = text(
                 await client.callTool({
                     name: 'query',

@@ -9,8 +9,21 @@ locals {
 
 resource "random_uuid" "scope" {}
 
-# Periscope.Reader is the only app role: it grants access to every source.
+# Periscope.Reader opens the server and every source that names no roles of its own.
 resource "random_uuid" "reader" {}
+
+# One more role per entry of source_roles, for the sources that name it in ROLES.
+resource "random_uuid" "source_role" {
+  for_each = var.source_roles
+}
+
+locals {
+  source_role_members = merge([
+    for role, members in var.source_roles : {
+      for member in members : "${role}/${member}" => { role = role, member = member }
+    }
+  ]...)
+}
 
 resource "azuread_application" "periscope" {
   display_name     = var.name
@@ -37,9 +50,21 @@ resource "azuread_application" "periscope" {
     id                   = random_uuid.reader.result
     value                = "Periscope.Reader"
     display_name         = "Periscope.Reader"
-    description          = "Access to every source of this Periscope"
+    description          = "Access to this Periscope and to every source that names no roles of its own"
     allowed_member_types = ["User", "Application"]
     enabled              = true
+  }
+
+  dynamic "app_role" {
+    for_each = var.source_roles
+    content {
+      id                   = random_uuid.source_role[app_role.key].result
+      value                = app_role.key
+      display_name         = app_role.key
+      description          = "Access to the sources of this Periscope that name this role"
+      allowed_member_types = ["User", "Application"]
+      enabled              = true
+    }
   }
 
   # claude.ai custom connector (confidential client with secret)
@@ -73,6 +98,14 @@ resource "azuread_app_role_assignment" "applications" {
 
   app_role_id         = random_uuid.reader.result
   principal_object_id = each.value
+  resource_object_id  = azuread_service_principal.periscope.object_id
+}
+
+resource "azuread_app_role_assignment" "source_roles" {
+  for_each = local.source_role_members
+
+  app_role_id         = random_uuid.source_role[each.value.role].result
+  principal_object_id = each.value.member
   resource_object_id  = azuread_service_principal.periscope.object_id
 }
 
