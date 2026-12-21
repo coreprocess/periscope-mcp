@@ -13,6 +13,7 @@ import type {
 } from '../adapter.ts';
 import { AzureToken, serverIdentityTokens, type TokenRequest } from '../azure-token.ts';
 import { likePattern, parseOptions, remaining, splitPath } from '../common.ts';
+import { openSshTunnel } from '../ssh/tunnel.ts';
 import { loadMysqlInventory, type MysqlInventory, type MysqlServer, type Run, readServer } from './inventory.ts';
 import { bindParameters, checkReadOnlyStatement, literal } from './lexer.ts';
 import { type MappedColumn, type MysqlField, mapMysqlField } from './types.ts';
@@ -99,6 +100,8 @@ export class MysqlAdapter implements SourceAdapter {
     readonly #token: AzureToken | undefined;
     readonly #slots = new Slots(MAX_CONNECTIONS);
     readonly #allowRoutines: ReadonlySet<string>;
+    /** What closes the SSH tunnel of a connection that goes through one. */
+    readonly #tunnels = new WeakMap<mysql.Connection, () => void>();
     #server: MysqlServer | undefined;
     #inventory: MysqlInventory | undefined;
     #inventoryAt = 0;
@@ -116,7 +119,10 @@ export class MysqlAdapter implements SourceAdapter {
     async #open(withDatabase = true): Promise<mysql.Connection> {
         const c = this.config;
         const password = this.#token ? await this.#token.get() : c.password;
+        // host and port are the database's as the SSH server sees them; the certificate is checked against that host
+        const tunnel = c.ssh ? await openSshTunnel(c.name, c.ssh, { host: c.host, port: c.port }) : undefined;
         const connection = mysql.createConnection({
+            ...(tunnel ? { stream: tunnel.stream } : {}),
             host: c.host,
             port: c.port,
             user: c.user,
@@ -136,6 +142,7 @@ export class MysqlAdapter implements SourceAdapter {
             dateStrings: true,
             connectTimeout: CONNECT_TIMEOUT_MS,
         });
+        if (tunnel) this.#tunnels.set(connection, tunnel.close);
         // an error of a connection nobody waits on (a reset while idle) would otherwise end the process
         connection.on('error', (error) => {
             this.#log?.warn({ error: error.message, source: c.name }, 'mysql connection error');
@@ -143,10 +150,16 @@ export class MysqlAdapter implements SourceAdapter {
         await new Promise<void>((resolve, reject) => {
             connection.connect((error) => (error ? reject(error) : resolve()));
         }).catch((error: unknown) => {
-            connection.destroy();
+            this.#close(connection);
             throw error;
         });
         return connection;
+    }
+
+    /** Closes a connection, and the SSH tunnel it went through. */
+    #close(connection: mysql.Connection): void {
+        connection.destroy();
+        this.#tunnels.get(connection)?.();
     }
 
     /** A connection whose session reads only, with the server's own limit on the run time of a statement. */
@@ -164,7 +177,7 @@ export class MysqlAdapter implements SourceAdapter {
             await query('START TRANSACTION READ ONLY');
             return connection;
         } catch (error) {
-            connection.destroy();
+            this.#close(connection);
             throw error;
         }
     }
@@ -177,7 +190,7 @@ export class MysqlAdapter implements SourceAdapter {
             try {
                 return await fn(run(connection));
             } finally {
-                connection.destroy();
+                this.#close(connection);
             }
         } finally {
             release();
@@ -190,7 +203,7 @@ export class MysqlAdapter implements SourceAdapter {
         try {
             return await readServer(run(connection), this.#server);
         } finally {
-            connection.destroy();
+            this.#close(connection);
         }
     }
 
@@ -259,6 +272,15 @@ export class MysqlAdapter implements SourceAdapter {
                         : ''
                 }`,
                 'no LOAD DATA LOCAL (not negotiated), one statement per request',
+                ...(this.config.ssh
+                    ? [
+                          `SSH tunnel: each connection has an SSH connection that can forward to the database and do nothing else; ${
+                              this.config.ssh.trustAnyHostKey
+                                  ? 'WARNING: the host key is not checked (SSH_TRUST_ANY_HOST_KEY)'
+                                  : 'host key pinned'
+                          }`,
+                      ]
+                    : []),
             ],
             credential: inventory?.credential ?? 'unverified',
             ...(inventory ? { credentialNote: inventory.credentialNote } : {}),
@@ -303,7 +325,7 @@ export class MysqlAdapter implements SourceAdapter {
         try {
             await run(connection)(`KILL QUERY ${threadId}`);
         } finally {
-            connection.destroy();
+            this.#close(connection);
         }
     }
 
@@ -321,11 +343,11 @@ export class MysqlAdapter implements SourceAdapter {
                     context.log.warn({ error: sourceError(error).message }, 'mysql statement could not be stopped');
                 });
             }
-            connection?.destroy();
+            if (connection) this.#close(connection);
         };
         const cleanup = (): void => {
             context.signal.removeEventListener('abort', onAbort);
-            connection?.destroy();
+            if (connection) this.#close(connection);
             release();
         };
         try {

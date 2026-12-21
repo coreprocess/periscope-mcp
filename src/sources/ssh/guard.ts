@@ -4,11 +4,15 @@ import { isAllowedSftpPacket } from '../sftp/protocol.ts';
 
 /**
  * The wire guard of every SSH connection Periscope opens (concept §7.1). The SSH library builds each message it
- * sends in a method of its protocol object; the guard replaces every such method that an SFTP connection does not
- * need with one that throws. So no shell, no command, no pseudo-terminal, no agent or X11 forwarding and no
- * port forwarding leaves the process, whatever code asks for it. A method the guard does not know is blocked. The
- * guard also reads what is sent on the channel: each message must be one whole SFTP request that reads.
+ * sends in a method of its protocol object; the guard replaces every such method that the connection's one purpose
+ * does not need with one that throws. So no shell, no command, no pseudo-terminal, no agent or X11 forwarding and no
+ * port forwarding leaves the process, whatever code asks for it. A method the guard does not know is blocked. On an
+ * `sftp` connection the guard also reads what is sent on the channel: each message must be one whole SFTP request
+ * that reads.
  */
+
+/** What a connection is for: the `sftp` subsystem, or one forwarded connection to one target. */
+export type SshUse = { kind: 'sftp' } | { kind: 'forward'; host: string; port: number };
 
 /**
  * Messages every connection needs: the transport, the sign-in, closing, flow control, the data of open channels, and
@@ -55,22 +59,30 @@ const methodNames = (target: object): string[] => {
     return [...names];
 };
 
-/**
- * The checks of the messages that open the SFTP subsystem, and of the channel's data; a message that is neither here
- * nor part of the transport is blocked. The library sends a request that is written to the channel in one piece as
- * one message, unless the server's window is used up: then the piece is blocked, not passed on.
- */
-const SFTP: Record<string, (args: unknown[]) => boolean> = {
-    session: () => true,
-    subsystem: ([, name]) => name === 'sftp',
-    channelData: ([, data]) => Buffer.isBuffer(data) && isAllowedSftpPacket(data),
-};
-
 /** Puts the guard on a protocol object. `source` names the source in the error. */
-export const guardSshProtocol = (source: string, protocol: object): void => {
+export const guardSshProtocol = (source: string, protocol: object, use: SshUse): void => {
+    let forwards = 0;
+    /**
+     * The checks of the messages that open what the connection is for, and of its channel data; a message that is
+     * neither here nor part of the transport is blocked. The library sends a request that is written to the channel
+     * in one piece as one message, unless the server's window is used up: then the piece is blocked, not passed on.
+     */
+    const purpose: Record<string, (args: unknown[]) => boolean> =
+        use.kind === 'sftp'
+            ? {
+                  session: () => true,
+                  subsystem: ([, name]) => name === 'sftp',
+                  channelData: ([, data]) => Buffer.isBuffer(data) && isAllowedSftpPacket(data),
+              }
+            : {
+                  directTcpip: ([, , , target]) => {
+                      const { dstIP, dstPort } = (target ?? {}) as { dstIP?: unknown; dstPort?: unknown };
+                      return dstIP === use.host && dstPort === use.port && ++forwards === 1;
+                  },
+              };
     for (const name of methodNames(protocol)) {
         const original: unknown = Reflect.get(protocol, name);
-        const allows = Object.hasOwn(SFTP, name) ? SFTP[name] : undefined;
+        const allows = Object.hasOwn(purpose, name) ? purpose[name] : undefined;
         if (typeof original !== 'function' || (TRANSPORT.has(name) && !allows)) continue;
         const guarded: Method = (...args) => {
             if (!allows?.(args)) throw new WireGuardError(source, `SSH ${name}`);

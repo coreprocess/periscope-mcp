@@ -205,6 +205,15 @@ const schemas = {
         AUTH: auth.optional(),
         SSL: z.enum(['disable', 'no-verify', 'require', 'verify-full']).optional(),
         ALLOW_ROUTINES: list.optional(),
+        SSH_HOST: z.string().min(1).optional(),
+        SSH_PORT: port.optional(),
+        SSH_USER: z.string().min(1).optional(),
+        SSH_PASSWORD: z.string().optional(),
+        SSH_PRIVATE_KEY: z.string().optional(),
+        SSH_PASSPHRASE: z.string().optional(),
+        SSH_HOST_KEY: list.optional(),
+        SSH_TRUST_ANY_HOST_KEY: bool.optional(),
+        SSH_LEGACY_ALGORITHMS: bool.optional(),
     }),
 } as const;
 
@@ -224,6 +233,9 @@ export const SECRET_KEYS = new Set([
     'CONNECT_STRING',
     'PRIVATE_KEY',
     'PASSPHRASE',
+    'SSH_PASSWORD',
+    'SSH_PRIVATE_KEY',
+    'SSH_PASSPHRASE',
 ]);
 
 type Raw<T extends SourceType> = z.infer<(typeof schemas)[T]>;
@@ -368,6 +380,8 @@ export interface MysqlSourceConfig extends CommonSourceConfig {
     ssl: 'disable' | 'no-verify' | 'require' | 'verify-full';
     /** Upper-cased names of functions and views a query may use, with or without schema. */
     allowRoutines: string[];
+    /** The SSH server every connection to the database goes through, if any. */
+    ssh: SshEndpoint | undefined;
 }
 
 export interface SftpSourceConfig extends CommonSourceConfig {
@@ -432,22 +446,38 @@ const buildOracleConnectString = (raw: Raw<'oracle'>): string => {
 };
 
 /** The SSH server of a source, from its `HOST`, `USER`, credential and host key settings. */
-const sshEndpoint = (raw: Raw<'sftp'>): SshEndpoint => {
-    if (!raw.PASSWORD && !raw.PRIVATE_KEY) throw new Error('needs PASSWORD or PRIVATE_KEY');
-    if (raw.PASSPHRASE && !raw.PRIVATE_KEY) throw new Error('PASSPHRASE needs PRIVATE_KEY');
+type SshKeys = Pick<
+    Raw<'sftp'>,
+    | 'HOST'
+    | 'PORT'
+    | 'USER'
+    | 'PASSWORD'
+    | 'PRIVATE_KEY'
+    | 'PASSPHRASE'
+    | 'HOST_KEY'
+    | 'TRUST_ANY_HOST_KEY'
+    | 'LEGACY_ALGORITHMS'
+>;
+
+/** An SSH server from its keys; `prefix` is what the keys carry in front of these names, for the messages. */
+const sshEndpoint = (raw: SshKeys, prefix = ''): SshEndpoint => {
+    if (!raw.PASSWORD && !raw.PRIVATE_KEY) throw new Error(`needs ${prefix}PASSWORD or ${prefix}PRIVATE_KEY`);
+    if (raw.PASSPHRASE && !raw.PRIVATE_KEY) throw new Error(`${prefix}PASSPHRASE needs ${prefix}PRIVATE_KEY`);
     const hostKeys = raw.HOST_KEY ?? [];
     const trustAnyHostKey = raw.TRUST_ANY_HOST_KEY ?? false;
     for (const fingerprint of hostKeys) {
         if (!isHostKeyFingerprint(fingerprint)) {
             throw new Error(
-                `HOST_KEY entry '${fingerprint}' must be a fingerprint as ssh-keygen -l prints it (SHA256:…)`
+                `${prefix}HOST_KEY entry '${fingerprint}' must be a fingerprint as ssh-keygen -l prints it (SHA256:…)`
             );
         }
     }
     if (hostKeys.length === 0 && !trustAnyHostKey) {
-        throw new Error("needs HOST_KEY, the fingerprint of the server's host key (SHA256:…)");
+        throw new Error(`needs ${prefix}HOST_KEY, the fingerprint of the server's host key (SHA256:…)`);
     }
-    if (hostKeys.length > 0 && trustAnyHostKey) throw new Error('HOST_KEY and TRUST_ANY_HOST_KEY exclude each other');
+    if (hostKeys.length > 0 && trustAnyHostKey) {
+        throw new Error(`${prefix}HOST_KEY and ${prefix}TRUST_ANY_HOST_KEY exclude each other`);
+    }
     return {
         host: raw.HOST,
         port: raw.PORT ?? 22,
@@ -460,6 +490,30 @@ const sshEndpoint = (raw: Raw<'sftp'>): SshEndpoint => {
         trustAnyHostKey,
         legacyAlgorithms: raw.LEGACY_ALGORITHMS ?? false,
     };
+};
+
+/** The SSH server of a mysql source that is reached through one: every `SSH_*` key belongs to `SSH_HOST`. */
+const mysqlTunnel = (raw: Raw<'mysql'>): SshEndpoint | undefined => {
+    if (!raw.SSH_HOST) {
+        const stray = Object.entries(raw).find(([key, value]) => key.startsWith('SSH_') && value !== undefined);
+        if (stray) throw new Error(`${stray[0]} needs SSH_HOST`);
+        return undefined;
+    }
+    if (!raw.SSH_USER) throw new Error('SSH_HOST needs SSH_USER');
+    return sshEndpoint(
+        {
+            HOST: raw.SSH_HOST,
+            PORT: raw.SSH_PORT,
+            USER: raw.SSH_USER,
+            PASSWORD: raw.SSH_PASSWORD,
+            PRIVATE_KEY: raw.SSH_PRIVATE_KEY,
+            PASSPHRASE: raw.SSH_PASSPHRASE,
+            HOST_KEY: raw.SSH_HOST_KEY,
+            TRUST_ANY_HOST_KEY: raw.SSH_TRUST_ANY_HOST_KEY,
+            LEGACY_ALGORITHMS: raw.SSH_LEGACY_ALGORITHMS,
+        },
+        'SSH_'
+    );
 };
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
@@ -718,6 +772,7 @@ export const buildSourceConfig = (
                 azureAuth,
                 ssl,
                 allowRoutines: (r.ALLOW_ROUTINES ?? []).map((s) => s.toUpperCase()),
+                ssh: mysqlTunnel(r),
             };
         }
     }

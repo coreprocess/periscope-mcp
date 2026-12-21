@@ -591,7 +591,7 @@ describe('sftp source', () => {
             ['a read and a REMOVE in one message', raw(Buffer.concat([packet(7, 1, target), packet(13, 2, target)]))],
         ];
         for (const [name, attempt] of attempts) {
-            const client = await connectSsh('exchange', ssh);
+            const client = await connectSsh('exchange', ssh, { kind: 'sftp' });
             const outcome = await new Promise<unknown>((resolve) => {
                 client.once('error', resolve);
                 setTimeout(() => resolve(new Error('nothing kept it from being sent')), 5_000).unref();

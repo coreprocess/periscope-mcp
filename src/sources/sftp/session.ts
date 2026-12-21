@@ -56,7 +56,7 @@ export class SftpTreeSession implements TreeSession {
     }
 
     static async connect(config: SftpSourceConfig, signal: AbortSignal): Promise<SftpTreeSession> {
-        const client = await connectSsh(config.name, config.ssh, signal);
+        const client = await connectSsh(config.name, config.ssh, { kind: 'sftp' }, signal);
         try {
             const channel = await new Promise<Duplex>((resolve, reject) => {
                 client.subsys('sftp', (error, stream) => (error ? reject(error) : resolve(stream)));

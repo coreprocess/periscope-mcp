@@ -273,6 +273,7 @@ describe('source configuration', () => {
             [plain.host, plain.port, plain.database, plain.password, plain.azureAuth, plain.ssl, plain.allowRoutines],
             ['db.example.com', 3306, undefined, 'p', false, 'verify-full', []]
         );
+        assert.equal(plain.ssh, undefined);
         const full = mysql({
             PASSWORD: 'p',
             PORT: '3307',
@@ -295,6 +296,58 @@ describe('source configuration', () => {
             [{ PASSWORD: 'p', URL: 'mysql://db.example.com/app' }, /URL/],
             [{ PASSWORD: 'p', LOCAL_INFILE: 'true' }, /LOCAL_INFILE/],
             [{ PASSWORD: 'p', MULTIPLE_STATEMENTS: 'true' }, /MULTIPLE_STATEMENTS/],
+        ] as const) {
+            expectConfigError(() => mysql(keys), reason);
+        }
+        // through an SSH server: the same keys as an sftp source, each with SSH_ in front
+        const fingerprint = `SHA256:${'A'.repeat(43)}`;
+        const bastion = { PASSWORD: 'p', SSH_HOST: 'bastion.example.com', SSH_USER: 'tunnel' };
+        const tunnelled = mysql({ ...bastion, SSH_PASSWORD: 's', SSH_HOST_KEY: fingerprint });
+        assert.ok(tunnelled?.type === 'mysql');
+        assert.deepEqual(tunnelled.ssh, {
+            host: 'bastion.example.com',
+            port: 22,
+            user: 'tunnel',
+            password: 's',
+            privateKey: undefined,
+            passphrase: undefined,
+            hostKeys: [fingerprint],
+            trustAnyHostKey: false,
+            legacyAlgorithms: false,
+        });
+        const keyed = mysql({
+            ...bastion,
+            SSH_PORT: '2222',
+            SSH_PRIVATE_KEY: '-----BEGIN OPENSSH PRIVATE KEY-----\\nAAAA\\n-----END OPENSSH PRIVATE KEY-----',
+            SSH_PASSPHRASE: 'pp',
+            SSH_TRUST_ANY_HOST_KEY: 'true',
+            SSH_LEGACY_ALGORITHMS: 'true',
+        });
+        assert.ok(keyed?.type === 'mysql' && keyed.ssh);
+        assert.deepEqual(
+            [keyed.ssh.port, keyed.ssh.passphrase, keyed.ssh.trustAnyHostKey, keyed.ssh.legacyAlgorithms],
+            [2222, 'pp', true, true]
+        );
+        assert.match(String(keyed.ssh.privateKey), /KEY-----\nAAAA\n-----END/);
+        for (const [keys, reason] of [
+            [{ PASSWORD: 'p', SSH_USER: 'tunnel' }, /SSH_USER needs SSH_HOST/],
+            [{ PASSWORD: 'p', SSH_HOST_KEY: fingerprint }, /SSH_HOST_KEY needs SSH_HOST/],
+            [{ PASSWORD: 'p', SSH_HOST: 'bastion.example.com', SSH_PASSWORD: 's' }, /SSH_HOST needs SSH_USER/],
+            [{ ...bastion, SSH_HOST_KEY: fingerprint }, /needs SSH_PASSWORD or SSH_PRIVATE_KEY/],
+            [{ ...bastion, SSH_PASSWORD: 's' }, /needs SSH_HOST_KEY/],
+            [
+                { ...bastion, SSH_PASSWORD: 's', SSH_HOST_KEY: 'MD5:aa:bb' },
+                /SSH_HOST_KEY entry .+ must be a fingerprint/,
+            ],
+            [
+                { ...bastion, SSH_PASSWORD: 's', SSH_HOST_KEY: fingerprint, SSH_TRUST_ANY_HOST_KEY: 'true' },
+                /SSH_HOST_KEY and SSH_TRUST_ANY_HOST_KEY exclude each other/,
+            ],
+            [
+                { ...bastion, SSH_PASSWORD: 's', SSH_HOST_KEY: fingerprint, SSH_PASSPHRASE: 'pp' },
+                /SSH_PASSPHRASE needs/,
+            ],
+            [{ ...bastion, SSH_PASSWORD: 's', SSH_HOST_KEY: fingerprint, SSH_COMMAND: 'ls' }, /SSH_COMMAND/],
         ] as const) {
             expectConfigError(() => mysql(keys), reason);
         }

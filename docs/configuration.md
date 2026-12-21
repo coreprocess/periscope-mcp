@@ -148,8 +148,11 @@ MariaDB 10.6 and 11.8; MySQL 5.7 is tested in CI only, since its image exists fo
 | `AUTH` | `azure`: Entra token as the password (Azure Database for MySQL), instead of `PASSWORD`; `USER` is the database user created for the identity. Needs `SSL=require` or `verify-full`, because the token is sent as it is |
 | `SSL` | `verify-full` (default) or `require`: TLS, and the server's certificate and host name are verified. `no-verify`: TLS without that check, open to interception. `disable`: no TLS |
 | `ALLOW_ROUTINES` | Comma-separated stored functions and views (`schema.name` or `name`) cleared after review |
+| `SSH_HOST` | Reach the database through this SSH server (see *Through an SSH server* below). Default: none, the database is reached directly |
+| `SSH_PORT`, `SSH_USER`, `SSH_PASSWORD`, `SSH_PRIVATE_KEY`, `SSH_PASSPHRASE`, `SSH_HOST_KEY`, `SSH_TRUST_ANY_HOST_KEY`, `SSH_LEGACY_ALGORITHMS` | The SSH server's port (default `22`), user, password or private key, and host key fingerprints: each as the key of the same name of an [`sftp`](#sftp) source. `SSH_USER`, `SSH_HOST_KEY` and one of `SSH_PASSWORD` and `SSH_PRIVATE_KEY` are required with `SSH_HOST` |
 
-`PASSWORD` is a secret. There is no key for a connection URL: a URL carries driver options, and nothing in the
+`PASSWORD`, `SSH_PASSWORD`, `SSH_PRIVATE_KEY` and `SSH_PASSPHRASE` are secrets; keep each in a secret of its own.
+There is no key for a connection URL: a URL carries driver options, and nothing in the
 configuration can turn on what the connection leaves out (several statements in one request, `LOCAL INFILE`).
 
 ```bash
@@ -166,6 +169,25 @@ PERISCOPE_SOURCE_0_PASSWORD=…             # from the secret store
 and every ten minutes while it is used (reading the server and its views), one per running query or `describe`, at
 most six at a time, and a short one that tells the server to stop a cancelled statement. With `AUTH=azure`, the
 token comes from Entra like every token of the identity.
+
+**Through an SSH server.** With `SSH_HOST`, every one of these connections goes through an SSH connection of its
+own to `SSH_HOST`:`SSH_PORT`, which is then the only address Periscope itself reaches for the source; `HOST` and
+`PORT` are the database as the SSH server reaches it, and the SSH server opens that connection. The SSH connection
+ends with the database connection it carries. It is checked like an `sftp` source's: the server must present a host
+key of `SSH_HOST_KEY`, and the same algorithms are offered. On it Periscope can ask for one connection to
+`HOST`:`PORT` and nothing else: no command, no shell, no file transfer, no other forwarding (concept §7.1 B). The
+SSH user needs no more than that: on OpenSSH, `PermitOpen <HOST>:<PORT>` with `AllowTcpForwarding local`, no
+terminal and no command (`ForceCommand /bin/false`, `PermitTTY no`). TLS to the database works as without the
+tunnel: `require` and `verify-full` check the certificate against `HOST`. Signing in to the SSH server for each
+connection adds a fraction of a second to every query. Only `mysql` sources have this.
+
+```bash
+PERISCOPE_SOURCE_0_HOST=db.internal.example.com      # as the SSH server reaches it
+PERISCOPE_SOURCE_0_SSH_HOST=bastion.example.com
+PERISCOPE_SOURCE_0_SSH_USER=periscope
+PERISCOPE_SOURCE_0_SSH_PRIVATE_KEY=…                 # from the secret store
+PERISCOPE_SOURCE_0_SSH_HOST_KEY=SHA256:Zm9yLWV4YW1wbGUtb25seS1ub3QtYS1yZWFsLWtleQo
+```
 
 **The account's rights.** `SELECT` on the tables and views agents should read, and `SHOW VIEW` on the same schemas:
 without it the account cannot read a view's definition, and a view whose definition is unread is blocked. Optionally

@@ -206,6 +206,7 @@ for (const server of SERVERS) {
             azureAuth: false,
             ssl: server.ssl,
             allowRoutines: allowRoutines.map((name) => name.toUpperCase()),
+            ssh: undefined,
         });
 
         const makeAdapter = async (
@@ -638,6 +639,7 @@ describe('mysql source with ANSI_QUOTES and NO_BACKSLASH_ESCAPES', () => {
             azureAuth: false,
             ssl: 'no-verify',
             allowRoutines: [],
+            ssh: undefined,
         });
         await adapter.init(nullLoggers().log);
         harness = await createResultHarness();

@@ -1,6 +1,6 @@
 import { Client } from 'ssh2';
 import { PeriscopeError, summaryOf } from '../../core/errors.ts';
-import { guardSshProtocol, hostKeyFingerprint } from './guard.ts';
+import { guardSshProtocol, hostKeyFingerprint, type SshUse } from './guard.ts';
 
 /** How to reach and trust an SSH server, and how to sign in. */
 export interface SshEndpoint {
@@ -80,10 +80,11 @@ const protocolOf = (client: Client): object => {
 
 /**
  * Opens a guarded SSH connection. The server's host key must be one of the configured fingerprints, the algorithms
- * are the lists above, and the wire guard lets nothing through but what SFTP reads need. `signal` ends the
- * attempt to connect; a connection that stands belongs to its caller, who may hand it to one user after another.
+ * are the lists above, and the wire guard lets nothing through but what `use` needs: SFTP reads, or one forwarded
+ * connection to one target. `signal` ends the attempt to connect; a connection that stands belongs to its caller,
+ * who may hand it to one user after another.
  */
-export const connectSsh = (source: string, endpoint: SshEndpoint, signal?: AbortSignal): Promise<Client> =>
+export const connectSsh = (source: string, endpoint: SshEndpoint, use: SshUse, signal?: AbortSignal): Promise<Client> =>
     new Promise((resolve, reject) => {
         const client = new Client();
         let presented: string | undefined;
@@ -151,7 +152,7 @@ export const connectSsh = (source: string, endpoint: SshEndpoint, signal?: Abort
                 keepaliveInterval: KEEPALIVE_INTERVAL_MS,
                 keepaliveCountMax: 3,
             });
-            guardSshProtocol(source, protocolOf(client));
+            guardSshProtocol(source, protocolOf(client), use);
             // requests are small and wait for their answer: held back for a fuller packet, each costs 40 ms
             client.setNoDelay(true);
         } catch (error) {

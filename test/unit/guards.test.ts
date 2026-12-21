@@ -969,7 +969,7 @@ describe('ssh wire guard', () => {
 
     it('lets an sftp connection open the sftp subsystem, send reading requests, and nothing else', () => {
         const protocol = new Protocol();
-        guardSshProtocol('exchange', protocol);
+        guardSshProtocol('exchange', protocol, { kind: 'sftp' });
         protocol.session();
         protocol.subsystem(0, 'sftp', true);
         protocol.channelData(0, lstat);
@@ -992,10 +992,37 @@ describe('ssh wire guard', () => {
         assert.throws(() => Object.assign(protocol, { exec: Protocol.prototype.exec }), TypeError);
     });
 
+    it('lets a tunnel open one connection to its one target, and nothing else', () => {
+        const protocol = new Protocol();
+        guardSshProtocol('erp', protocol, { kind: 'forward', host: 'db.example.com', port: 3306 });
+        const forward = (dstIP: string, dstPort: number) => () =>
+            protocol.directTcpip(0, 1, 1, { srcIP: '127.0.0.1', srcPort: 0, dstIP, dstPort });
+        for (const attempt of [
+            forward('other.example.com', 3306),
+            forward('db.example.com', 22),
+            forward('DB.example.com', 3306),
+            () => protocol.session(),
+            () => protocol.subsystem(0, 'sftp', true),
+            () => protocol.exec(),
+        ]) {
+            assert.throws(attempt, WireGuardError);
+        }
+        forward('db.example.com', 3306)();
+        // what goes through the tunnel is the database's protocol, with its own guard
+        protocol.channelData(0, remove);
+        assert.throws(forward('db.example.com', 3306), WireGuardError, 'a second connection');
+        assert.deepEqual(protocol.sent, ['directTcpip', 'channelData']);
+    });
+
     it("blocks every message of the library's protocol that starts or changes something at the server", () => {
         const library: { prototype: object } = createRequire(import.meta.url)('ssh2/lib/protocol/Protocol.js');
-        const protocol = Object.create(library.prototype) as Record<string, (...args: unknown[]) => unknown>;
-        guardSshProtocol('exchange', protocol);
+        const guarded = (use: Parameters<typeof guardSshProtocol>[2]) => {
+            const protocol = Object.create(library.prototype) as Record<string, (...args: unknown[]) => unknown>;
+            guardSshProtocol('exchange', protocol, use);
+            return protocol;
+        };
+        const sftp = guarded({ kind: 'sftp' });
+        const tunnel = guarded({ kind: 'forward', host: 'db.example.com', port: 3306 });
         for (const name of [
             'exec',
             'shell',
@@ -1016,8 +1043,14 @@ describe('ssh wire guard', () => {
             'channelExtData',
             'authHostbased',
         ]) {
-            assert.equal(typeof Object.getPrototypeOf(protocol)[name], 'function', `the library has no ${name}`);
-            assert.throws(() => protocol[name]?.(0, 'x', true), WireGuardError, name);
+            assert.equal(typeof Object.getPrototypeOf(sftp)[name], 'function', `the library has no ${name}`);
+            assert.throws(() => sftp[name]?.(0, 'x', true), WireGuardError, name);
+            // a tunnel's `directTcpip` is let through for its target only, and these arguments name none
+            assert.throws(() => tunnel[name]?.(0, 'x', true), WireGuardError, name);
+        }
+        // nor does a tunnel open the channel that commands, shells and subsystems need
+        for (const name of ['session', 'subsystem']) {
+            assert.throws(() => tunnel[name]?.(0, 'sftp', true), WireGuardError, name);
         }
     });
 
