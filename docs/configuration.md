@@ -51,7 +51,7 @@ All configuration comes from environment variables. For local use, `--env-file <
 ```bash
 PERISCOPE_SOURCE_N=3                 # number of sources; indices run 0 … N-1
 PERISCOPE_SOURCE_<i>_NAME=…          # identifier used in tool calls: [a-z0-9_-]{1,64}, unique
-PERISCOPE_SOURCE_<i>_TYPE=…          # postgres | oracle | mssql | cosmos | blob | loganalytics | resourcegraph | redis | kim | rest | sftp
+PERISCOPE_SOURCE_<i>_TYPE=…          # postgres | oracle | mssql | cosmos | blob | loganalytics | resourcegraph | redis | kim | rest | sftp | mysql
 PERISCOPE_SOURCE_<i>_<KEY>=…
 ```
 
@@ -132,6 +132,67 @@ SQL Server 2017+, Azure SQL Database and Azure SQL Managed Instance.
 | `READ_INTENT` | `true`: connect with `ApplicationIntent=ReadOnly` (readable secondary). Defaults to `true` when the connection string contains it. |
 | `ALLOW_ROUTINES` | Comma-separated functions (`schema.name` or `name`) cleared after review |
 | `ALLOW_LINKED_SERVERS` | `true` to allow four-part names and views that use linked servers |
+
+### `mysql`
+
+MySQL from 5.7.8 and MariaDB from 10.1.1, including Azure Database for MySQL. Tested against MySQL 8.0 and 8.4 and
+MariaDB 10.6 and 11.8; MySQL 5.7 is tested in CI only, since its image exists for amd64 alone.
+
+| Key | Description |
+|---|---|
+| `HOST` | Host name or address of the server |
+| `PORT` | Default `3306` |
+| `DATABASE` | The session's default database: the one a table name without a schema means. Optional |
+| `USER` | Account to sign in as |
+| `PASSWORD` | Its password |
+| `AUTH` | `azure`: Entra token as the password (Azure Database for MySQL), instead of `PASSWORD`; `USER` is the database user created for the identity. Needs `SSL=require` or `verify-full`, because the token is sent as it is |
+| `SSL` | `verify-full` (default) or `require`: TLS, and the server's certificate and host name are verified. `no-verify`: TLS without that check, open to interception. `disable`: no TLS |
+| `ALLOW_ROUTINES` | Comma-separated stored functions and views (`schema.name` or `name`) cleared after review |
+
+`PASSWORD` is a secret. There is no key for a connection URL: a URL carries driver options, and nothing in the
+configuration can turn on what the connection leaves out (several statements in one request, `LOCAL INFILE`).
+
+```bash
+PERISCOPE_SOURCE_0_NAME=erp
+PERISCOPE_SOURCE_0_TYPE=mysql
+PERISCOPE_SOURCE_0_DESCRIPTION="ERP database: orders, invoices, customers"
+PERISCOPE_SOURCE_0_HOST=db.example.com
+PERISCOPE_SOURCE_0_DATABASE=erp
+PERISCOPE_SOURCE_0_USER=periscope
+PERISCOPE_SOURCE_0_PASSWORD=…             # from the secret store
+```
+
+**The network.** The source opens TCP connections to `HOST`:`PORT` and to nothing else: two when Periscope starts
+and every ten minutes while it is used (reading the server and its views), one per running query or `describe`, at
+most six at a time, and a short one that tells the server to stop a cancelled statement. With `AUTH=azure`, the
+token comes from Entra like every token of the identity.
+
+**The account's rights.** `SELECT` on the tables and views agents should read, and `SHOW VIEW` on the same schemas:
+without it the account cannot read a view's definition, and a view whose definition is unread is blocked. Optionally
+`SELECT` on `mysql.func`, so Periscope can list loadable functions. Nothing else: `EXECUTE` only for a function named
+in `ALLOW_ROUTINES`. `list_sources` shows `read-only verified` for an account that holds no more than `SELECT` and
+`SHOW VIEW`, `unverified` for one that holds roles (their privileges are not read), and `write-capable` otherwise.
+Periscope does not write whatever the account may do (concept §7.1 B).
+
+**TLS.** With `require` and `verify-full`, `HOST` must be a name the certificate carries, and the certificate must
+lead to a certificate authority the process trusts; a private one is added with `PERISCOPE_EXTRA_CA_CERTS`. A
+server that does not offer TLS, or whose certificate does not pass, is not connected to: there is no fallback to an
+unencrypted connection. TLS 1.2 is the oldest version spoken, so a server that offers only TLS 1.0 or 1.1 (MySQL 5.7
+builds before 5.7.28 without OpenSSL) is reached only with `SSL=disable`, in a network that is trusted. An account of
+MySQL 8 with the default `caching_sha2_password` signs in over TLS only.
+
+**Queries.** One `SELECT` (or `WITH … SELECT`), with `?` placeholders and `params` as an array of text, numbers,
+booleans or `null`. A query may call the server's own functions that only compute. Stored and loadable functions,
+and views that use them, are blocked unless named in `ALLOW_ROUTINES`; so are `GET_LOCK`, `SLEEP`, `BENCHMARK`,
+`LOAD_FILE` and sequences. A function cleared with `ALLOW_ROUTINES` still cannot change data, but it can do what no
+session mode refuses, such as taking a named lock: review it first. On MariaDB, `JSON_TABLE` is rejected as well,
+because there the name can also mean a stored function; `ALLOW_ROUTINES=JSON_TABLE,COLUMNS` clears it where no such
+function exists.
+
+**The session.** It runs with the server's own `sql_mode` plus `IGNORE_SPACE`, and in UTC: `NOW()` and `TIMESTAMP`
+values are UTC, `DATETIME` values are returned as stored. Values arrive exactly (concept §6.1). A date no calendar
+has (`0000-00-00`, a month or day `00`) fails the query and names the column; select it as text
+(`CAST(col AS CHAR)`).
 
 ### `cosmos`
 
@@ -344,6 +405,7 @@ cannot be brought up to date, since these algorithms no longer protect against a
 | `postgres` | array for `$1, $2, …` | `explain`, `analyze` |
 | `oracle` | object for `:name` or array for `:1, :2` | `explain` |
 | `mssql` | object for `@name` | `explain` (estimated plan, `SET SHOWPLAN_TEXT`) |
+| `mysql` | array for `?` | `explain` (the server's `EXPLAIN` of the statement) |
 | `cosmos` | `{ "@name": value }` or `[{ name, value }]` | `database`, `container` (required), `partitionKey` |
 | `blob` | not used | `container`, `tagFilter`, `include` (`metadata`, `tags`, `versions`, `snapshots`) |
 | `loganalytics` | not used | `timespan` (ISO 8601 duration or `start/end` interval) |

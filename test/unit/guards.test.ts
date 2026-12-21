@@ -8,6 +8,14 @@ import { analyzeKimQuery, lexKim } from '../../src/sources/kim/guard.ts';
 import { literalOf, nodePage, planKimQuery, recordPage } from '../../src/sources/kim/query.ts';
 import { checkOwnResourceOnly, crossResourceCall, lexKql } from '../../src/sources/loganalytics/guard.ts';
 import { checkReadOnlyStatement as checkTsql, lex as lexTsql } from '../../src/sources/mssql/lexer.ts';
+import { BUILTIN_FUNCTIONS, PAREN_KEYWORDS } from '../../src/sources/mysql/functions.ts';
+import { credentialOf, namesOfPlainView, type Run, readServer } from '../../src/sources/mysql/inventory.ts';
+import {
+    bindParameters,
+    checkReadOnlyStatement as checkMysql,
+    lex as lexMysql,
+    literal as mysqlLiteral,
+} from '../../src/sources/mysql/lexer.ts';
 import { checkReadOnlyStatement, lex } from '../../src/sources/oracle/lexer.ts';
 import { collectReferences, ensureParser, parseReadOnlyQuery } from '../../src/sources/postgres/guard.ts';
 import { isAllowedOnWire, parseReadOnlyCommand } from '../../src/sources/redis/guard.ts';
@@ -274,6 +282,291 @@ describe('sql server lexer and statement filter', () => {
 
     it('allows linked servers only when configured', () => {
         checkTsql('SELECT * FROM srv.app.dbo.t', { allowLinkedServers: true });
+    });
+});
+
+describe('mysql lexer, statement filter and server inventory', () => {
+    const plain = { ansiQuotes: false, noBackslashEscapes: false };
+    const builtins = new Set([...BUILTIN_FUNCTIONS, ...PAREN_KEYWORDS]);
+    const check = (sql: string, allowRoutines: string[] = [], mode = plain) =>
+        checkMysql(sql, { ...mode, builtins, allowRoutines: new Set(allowRoutines) });
+    const types = (sql: string, mode = plain) => lexMysql(sql, mode).map((token) => token.type);
+
+    it('reads strings, names and comments the way the session mode says', () => {
+        assert.deepEqual(types("SELECT `a;``b`, 'x;''y\\'z', \"s;\" /* ; */ FROM t -- ;\n# ;"), [
+            'word',
+            'quoted',
+            'punct',
+            'string',
+            'punct',
+            'string',
+            'word',
+            'word',
+        ]);
+        // ANSI_QUOTES: "…" is a name
+        assert.deepEqual(types('SELECT "a;b"', { ansiQuotes: true, noBackslashEscapes: false }), ['word', 'quoted']);
+        // NO_BACKSLASH_ESCAPES: the backslash does not hide the quote that ends the string
+        const tokens = lexMysql("SELECT 'a\\', f()", { ansiQuotes: false, noBackslashEscapes: true });
+        assert.deepEqual(
+            tokens.map((token) => token.value),
+            ['SELECT', "'a\\'", ',', 'F', '(', ')']
+        );
+        assert.throws(() => lexMysql("SELECT 'a\\', f()", plain), QueryRejectedError);
+        // `--` is a comment only in front of white space
+        assert.deepEqual(types('SELECT 1--1'), ['word', 'number', 'punct', 'punct', 'number']);
+        assert.deepEqual(types('SELECT 1 -- 1'), ['word', 'number']);
+        assert.deepEqual(types('SELECT @a, @@global.x, ?'), [
+            'word',
+            'variable',
+            'punct',
+            'variable',
+            'punct',
+            'param',
+        ]);
+        assert.equal(lexMysql('SELECT now /* c */ ()', plain).at(-2)?.afterComment, true);
+        assert.equal(lexMysql('SELECT now \n ()', plain).at(-2)?.afterComment, false);
+    });
+
+    it('accepts reading statements, strips one terminator and splits at placeholders', () => {
+        assert.deepEqual(check('SELECT 1;').parts, ['SELECT 1']);
+        assert.deepEqual(check("SELECT a FROM t WHERE b = ? AND c = '?' AND d = ?;").parts, [
+            'SELECT a FROM t WHERE b = ',
+            " AND c = '?' AND d = ",
+            '',
+        ]);
+        for (const sql of [
+            'WITH a AS (SELECT 1 AS x) SELECT * FROM a',
+            'WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5) SELECT * FROM n',
+            '(SELECT 1) UNION ALL (SELECT 2)',
+            'SELECT COUNT(*), count (*), MAX(a) OVER (PARTITION BY b ORDER BY c) FROM app.t GROUP BY d',
+            "SELECT INSERT('abc', 1, 1, 'x'), REPLACE(a, 'x', 'y'), CONVERT(a USING utf8mb4), CHAR(65 USING ascii)",
+            'SELECT CAST(a AS CHAR CHARACTER SET utf8mb4), CAST(b AS DECIMAL(10, 2)), a IN (1, 2) FROM t',
+            "SELECT DATE_ADD(d, INTERVAL 1 DAY), EXTRACT(YEAR FROM d), TRIM(BOTH 'x' FROM a) FROM t",
+            "SELECT `update`, t.`delete`, 'INTO OUTFILE' FROM `lock` AS t WHERE a = 0x1F AND b = 1e5",
+            'SELECT * FROM t AS x (a, b) JOIN u USING (id) WHERE EXISTS (SELECT 1 FROM v)',
+            "SELECT * FROM t WHERE MATCH (a, b) AGAINST ('x' IN BOOLEAN MODE)",
+            'SELECT a -- note\nFROM t # more\nWHERE b IN /* why */ (1, 2)',
+            'SELECT `größe`, straße FROM t LIMIT 10 OFFSET 5',
+        ]) {
+            check(sql);
+        }
+        assert.deepEqual(
+            [...check('SELECT a FROM app.`V_Open` x').identifiers],
+            ['SELECT', 'A', 'FROM', 'APP', 'V_OPEN', 'X']
+        );
+    });
+
+    it('rejects everything else', () => {
+        for (const sql of [
+            'SELECT 1; SELECT 2',
+            'SELECT 1; DROP TABLE t',
+            'UPDATE t SET a = 1',
+            'WITH a AS (SELECT 1) DELETE FROM t',
+            'WITH a AS (SELECT 1) UPDATE t SET b = 1',
+            'INSERT INTO t VALUES (1)',
+            'REPLACE INTO t VALUES (1)',
+            'SELECT 1 FROM t WHERE a = 1 INSERT',
+            "SELECT * FROM t INTO OUTFILE '/tmp/x'",
+            "SELECT a INTO DUMPFILE '/tmp/x' FROM t",
+            'SELECT a INTO @x FROM t',
+            'SELECT @x := 1',
+            'SELECT * FROM t FOR UPDATE',
+            'SELECT * FROM t FOR SHARE',
+            'SELECT * FROM t LOCK IN SHARE MODE',
+            'SELECT HIGH_PRIORITY * FROM t',
+            'SELECT * FROM t PROCEDURE ANALYSE()',
+            'SELECT NEXT VALUE FOR s',
+            'SELECT NEXTVAL(s)',
+            'SELECT s.nextval',
+            'SET @a = 1',
+            'CALL p()',
+            'DO SLEEP(1)',
+            'HANDLER t OPEN',
+            'SHOW TABLES',
+            "LOAD DATA INFILE '/etc/hostname' INTO TABLE t",
+            'SELECT /*! 1, */ 2',
+            'SELECT /*!80000 1, */ 2',
+            'SELECT /*M! 1, */ 2',
+            'SELECT /*+ MAX_EXECUTION_TIME(0) */ 1',
+            'SELECT 1 /* open',
+            "SELECT 'open",
+            'SELECT `open',
+            'SELECT (1',
+            'SELECT 1)',
+            'SELECT 1 -- c\r; DROP TABLE t',
+            'SELECT 1 # c\u2028FROM t',
+            'SELECT 1\0',
+            'SELECT 1f(2)',
+            'SELECT app.1f(2)',
+            'SELECT 1(2)',
+            'SELECT {fn now()}',
+            'SELECT a:b',
+            'SELECT \\N',
+            '',
+            ';',
+        ]) {
+            assert.throws(() => check(sql), QueryRejectedError, JSON.stringify(sql));
+        }
+    });
+
+    it("calls only the server's own functions that compute, and what the operator allowed", () => {
+        for (const sql of [
+            "SELECT GET_LOCK('a', 1)",
+            "SELECT RELEASE_LOCK('a')",
+            'SELECT SLEEP(1)',
+            'SELECT BENCHMARK(1000, 1)',
+            "SELECT LOAD_FILE('/etc/passwd')",
+            'SELECT LAST_INSERT_ID(5)',
+            'SELECT f(1)',
+            'SELECT app.f(1)',
+            'SELECT `f`(1)',
+            'SELECT f (1)',
+            'SELECT f /* c */ (1)',
+            // quoted or qualified, a name of the server means a stored function
+            'SELECT `now`()',
+            'SELECT app.now()',
+            'SELECT app . concat (1)',
+            // behind a comment the server looks for a stored function, whatever the session mode
+            'SELECT NOW /* c */ ()',
+            'SELECT count -- c\n(*)',
+            'SELECT TRIM # c\n(a)',
+            // a column list only where no call can stand
+            'SELECT f (a, b) FROM t',
+            'SELECT 1 FROM t AS x (f(1))',
+        ]) {
+            assert.throws(() => check(sql), QueryRejectedError, sql);
+        }
+        check('SELECT now (), NOW\n(), count(*) FROM t WHERE a IN /* c */ (1)');
+        check('SELECT f(1), app.f(2), `F`(3) FROM t', ['F']);
+        check('SELECT app.f(1) FROM t', ['APP.F']);
+        assert.throws(() => check('SELECT f(1)', ['APP.F']), QueryRejectedError);
+        assert.throws(() => check('SELECT other.f(1)', ['APP.F']), QueryRejectedError);
+        // a server that does not have the function itself would run a stored function of that name
+        const without = (name: string) => new Set([...builtins].filter((other) => other !== name));
+        const lacking = (sql: string, name: string) =>
+            checkMysql(sql, { ...plain, builtins: without(name), allowRoutines: new Set() });
+        assert.throws(() => lacking('SELECT NVL(a, 1) FROM t', 'NVL'), /no built-in function of this server/);
+        assert.throws(() => lacking("SELECT AGAINST ('x')", 'AGAINST'), QueryRejectedError);
+        assert.throws(() => lacking("SELECT (a) AGAINST ('x')", 'AGAINST'), QueryRejectedError);
+        assert.throws(() => lacking("SELECT f (a) AGAINST ('x')", 'AGAINST'), QueryRejectedError);
+        lacking("SELECT * FROM t WHERE MATCH (a, b) AGAINST ('x')", 'AGAINST');
+    });
+
+    it('writes parameters as literals of the session mode', () => {
+        assert.equal(mysqlLiteral("it's a \\ path", plain), "'it''s a \\\\ path'");
+        assert.equal(
+            mysqlLiteral("it's a \\ path", { ansiQuotes: true, noBackslashEscapes: true }),
+            "'it''s a \\ path'"
+        );
+        assert.equal(mysqlLiteral(-5, plain), '(-5)');
+        assert.equal(mysqlLiteral(true, plain), 'TRUE');
+        assert.equal(mysqlLiteral(null, plain), 'NULL');
+        assert.throws(() => mysqlLiteral('a\0b', plain), QueryRejectedError);
+        assert.throws(() => mysqlLiteral(Number.NaN, plain), QueryRejectedError);
+        const { parts } = check('SELECT * FROM t WHERE a = ? AND b >-?');
+        assert.equal(
+            bindParameters(parts, ["x' OR '1'='1", 5], plain),
+            "SELECT * FROM t WHERE a =  'x'' OR ''1''=''1'  AND b >- (5) "
+        );
+        assert.throws(() => bindParameters(parts, ['x'], plain), QueryRejectedError);
+        // the bound statement reads as one statement with the same calls
+        check(bindParameters(check('SELECT ?').parts, ["'; DROP TABLE t; -- \\"], plain));
+    });
+
+    it('blocks a view whose definition calls a function, in whatever mode it is read', () => {
+        const names = { builtins, allowRoutines: new Set(['APP.F_OK']) };
+        assert.deepEqual(
+            [
+                ...(namesOfPlainView(
+                    'select `o`.`id` AS `id`,ucase(`o`.`name`) AS `n` from `app`.`orders` `o`',
+                    names
+                ) ?? []),
+            ],
+            ['SELECT', 'O', 'ID', 'AS', 'UCASE', 'NAME', 'N', 'FROM', 'APP', 'ORDERS']
+        );
+        assert.ok(namesOfPlainView('select `app`.`f_ok`() AS `x`', names));
+        assert.equal(namesOfPlainView('select `app`.`f_write`() AS `x`', names), undefined);
+        // a call that only one reading of the string shows
+        assert.equal(namesOfPlainView("select 'a\\' AS `a`, f_write() AS `b`, '' AS `c`", names), undefined);
+        assert.equal(namesOfPlainView('select "a" AS `a`, f_write() AS "b"', names), undefined);
+        assert.equal(namesOfPlainView('select /*! f_write() */ 1', names), undefined);
+        // a definition the account may not read
+        assert.equal(namesOfPlainView(null, names), undefined);
+        assert.equal(namesOfPlainView('', names), undefined);
+    });
+
+    it('reads what an account may do from its grants', () => {
+        const state = (...grants: string[]) => credentialOf(grants).credential;
+        assert.equal(
+            state('GRANT USAGE ON *.* TO `r`@`%`', 'GRANT SELECT, SHOW VIEW ON `app`.* TO `r`@`%`'),
+            'read-only verified'
+        );
+        assert.equal(state('GRANT SELECT (`a`, `b`) ON `app`.`t` TO `r`@`%`'), 'read-only verified');
+        assert.equal(state('GRANT SELECT, INSERT ON `app`.* TO `r`@`%`'), 'write-capable');
+        assert.equal(state('GRANT SELECT (`a`), UPDATE (`b`) ON `app`.`t` TO `r`@`%`'), 'write-capable');
+        assert.equal(state('GRANT ALL PRIVILEGES ON *.* TO `w`@`%` WITH GRANT OPTION'), 'write-capable');
+        assert.equal(state('GRANT EXECUTE ON FUNCTION `app`.`f` TO `r`@`%`'), 'write-capable');
+        assert.equal(state('GRANT USAGE ON *.* TO `r`@`%`', 'GRANT `reporting`@`%` TO `r`@`%`'), 'unverified');
+    });
+
+    it("takes for the server's own only the names it answers to itself", async () => {
+        const serverError = (errno: number) => Object.assign(new Error('refused'), { errno, sqlState: 'HY000' });
+        const asked: string[] = [];
+        const server =
+            (version: string, mode: string, database: string | null = null): Run =>
+            async (sql) => {
+                asked.push(sql);
+                if (sql.startsWith('SELECT VERSION() AS')) return [{ version, mode }];
+                if (sql === 'SELECT DATABASE() AS name') return [{ name: database }];
+                if (sql === 'SELECT NOW()') return [{ now: 'x' }];
+                // too few arguments; a syntax of its own; no such function; no database to look in
+                if (sql === 'SELECT CONCAT()') throw serverError(1582);
+                if (sql === 'SELECT CAST()' || sql === 'SELECT IN()') throw serverError(1064);
+                if (sql === 'SELECT NVL()') throw serverError(1305);
+                throw serverError(1046);
+            };
+        const found = await readServer(server('8.4.3', 'ONLY_FULL_GROUP_BY,ANSI_QUOTES'));
+        assert.deepEqual(
+            {
+                flavor: found.flavor,
+                sqlMode: found.sqlMode,
+                lexMode: found.lexMode,
+                natives: [...found.natives].sort(),
+            },
+            {
+                flavor: 'mysql',
+                sqlMode: 'ONLY_FULL_GROUP_BY,ANSI_QUOTES,IGNORE_SPACE',
+                lexMode: { ansiQuotes: true, noBackslashEscapes: false },
+                natives: ['CAST', 'CONCAT', 'IN', 'NOW'],
+            }
+        );
+        assert.ok(asked.includes('SELECT GROUP_CONCAT()') && !asked.includes('SELECT GET_LOCK()'));
+        // the functions belong to the version: the same version is not asked again, another one is
+        asked.length = 0;
+        assert.equal((await readServer(server('8.4.3', ''), found)).natives, found.natives);
+        assert.equal(asked.length, 1);
+        assert.notEqual((await readServer(server('8.4.4', ''), found)).natives, found.natives);
+        const maria = await readServer(server('5.5.5-10.6.28-MariaDB-ubu2004', 'NO_BACKSLASH_ESCAPES'));
+        assert.deepEqual([maria.flavor, maria.lexMode.noBackslashEscapes], ['mariadb', true]);
+        // with a default database a stored function without parameters would run
+        await assert.rejects(readServer(server('8.4.3', '', 'app')), /without a default database/);
+        // an error of the connection says nothing about a name
+        const broken: Run = async (sql) => {
+            if (sql.startsWith('SELECT VERSION() AS')) return [{ version: '8.4.3', mode: '' }];
+            if (sql === 'SELECT DATABASE() AS name') return [{ name: null }];
+            throw Object.assign(new Error('Connection lost'), { code: 'PROTOCOL_CONNECTION_LOST' });
+        };
+        await assert.rejects(readServer(broken), /Connection lost/);
+        for (const [version, mode] of [
+            ['5.6.51', ''],
+            ['5.7.7', ''],
+            ['10.0.38-MariaDB', ''],
+            ['unknown', ''],
+            ['10.6.28-MariaDB', 'ORACLE,PIPES_AS_CONCAT'],
+            ['8.4.3', "x' OR '1"],
+        ] as const) {
+            await assert.rejects(readServer(server(version, mode)), Error, version);
+        }
     });
 });
 

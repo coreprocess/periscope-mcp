@@ -7,6 +7,7 @@ Periscope is an MCP server that gives AI agents **strictly read-only** query acc
 | PostgreSQL | SQL (one `SELECT`) | Parquet |
 | Oracle Database (19c+) | SQL (one `SELECT`) | Parquet |
 | SQL Server / Azure SQL | T-SQL (one `SELECT`) | Parquet |
+| MySQL / MariaDB | SQL (one `SELECT`) | Parquet |
 | Azure Cosmos DB for NoSQL | Cosmos NoSQL query language | NDJSON (gzip) |
 | Azure Blob Storage | Glob or prefix, optional tag filter | NDJSON listing; contents referenced in place |
 | Azure Log Analytics / Application Insights | KQL | Parquet |

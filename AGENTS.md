@@ -47,12 +47,12 @@ The guarantee is the product. It must hold even when the configured credential c
   never import the result store writers.
 - Every guard fails closed: whatever it does not fully understand, it rejects.
 - A change to a guard — the Postgres syntax-tree guard and inventory, the Oracle lexer and
-  inventory, the SQL Server lexer and inventory, the KIM query check and wire allowlist, the Redis allowlist and wire guard, the Cosmos and Blob wire guards, the Log
+  inventory, the SQL Server lexer and inventory, the MySQL lexer, function list and inventory, the KIM query check and wire allowlist, the Redis allowlist and wire guard, the Cosmos and Blob wire guards, the Log
   Analytics endpoint and cross-resource check, the SFTP request check and the SSH wire guard — comes with unit tests in `test/unit/guards.test.ts` and an attack case in
   the source's integration test. Integration tests use write-capable credentials and verify
   that the data is unchanged.
 - Dependencies a guard hooks into (`@redis/client`, `@azure/cosmos`, `@azure/storage-blob`,
-  `pg`, `oracledb`, `mssql`, `libpg-query`, `ssh2`) are pinned to exact versions; bump them only together with
+  `pg`, `oracledb`, `mssql`, `mysql2`, `libpg-query`, `ssh2`) are pinned to exact versions; bump them only together with
   their integration test. `tedious` carries a pnpm patch (`patches/`) that returns decimal and
   money values as exact strings; a `tedious` bump needs the patch regenerated.
 - One `hyparquet` for reader and writer: `hyparquet-writer` asks for an exact `hyparquet` version of its own,

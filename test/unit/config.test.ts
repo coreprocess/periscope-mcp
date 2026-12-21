@@ -260,6 +260,46 @@ describe('source configuration', () => {
         }
     });
 
+    it('parses mysql sources, verifies the server by default and sends no token over an unverified connection', () => {
+        const mysql = (keys: Record<string, string>) => {
+            const env: Record<string, string> = { PERISCOPE_SOURCE_N: '1' };
+            const all = { NAME: 'erp', TYPE: 'mysql', HOST: 'db.example.com', USER: 'reader', ...keys };
+            for (const [key, value] of Object.entries(all)) env[`PERISCOPE_SOURCE_0_${key}`] = value;
+            return parseSources(env, defaults)[0];
+        };
+        const plain = mysql({ PASSWORD: 'p' });
+        assert.ok(plain?.type === 'mysql');
+        assert.deepEqual(
+            [plain.host, plain.port, plain.database, plain.password, plain.azureAuth, plain.ssl, plain.allowRoutines],
+            ['db.example.com', 3306, undefined, 'p', false, 'verify-full', []]
+        );
+        const full = mysql({
+            PASSWORD: 'p',
+            PORT: '3307',
+            DATABASE: 'app',
+            SSL: 'disable',
+            ALLOW_ROUTINES: 'app.f, g',
+        });
+        assert.ok(full?.type === 'mysql');
+        assert.deepEqual(
+            [full.port, full.database, full.ssl, full.allowRoutines],
+            [3307, 'app', 'disable', ['APP.F', 'G']]
+        );
+        const entra = mysql({ AUTH: 'azure', SSL: 'require' });
+        assert.ok(entra?.type === 'mysql' && entra.azureAuth && entra.password === undefined);
+        for (const [keys, reason] of [
+            [{ AUTH: 'azure', PASSWORD: 'p' }, /exclude each other/],
+            [{ AUTH: 'azure', SSL: 'no-verify' }, /verified TLS/],
+            [{ AUTH: 'azure', SSL: 'disable' }, /verified TLS/],
+            [{ PASSWORD: 'p', SSL: 'prefer' }, /PERISCOPE_SOURCE_0_SSL/],
+            [{ PASSWORD: 'p', URL: 'mysql://db.example.com/app' }, /URL/],
+            [{ PASSWORD: 'p', LOCAL_INFILE: 'true' }, /LOCAL_INFILE/],
+            [{ PASSWORD: 'p', MULTIPLE_STATEMENTS: 'true' }, /MULTIPLE_STATEMENTS/],
+        ] as const) {
+            expectConfigError(() => mysql(keys), reason);
+        }
+    });
+
     it('parses rest sources with rules, headers and script variables', () => {
         const [source] = parseSources(
             {

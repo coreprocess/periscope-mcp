@@ -7,6 +7,7 @@ import { CosmosAdapter } from './cosmos/adapter.ts';
 import { KimAdapter } from './kim/adapter.ts';
 import { LogAnalyticsAdapter } from './loganalytics/adapter.ts';
 import { MssqlAdapter } from './mssql/adapter.ts';
+import { MysqlAdapter } from './mysql/adapter.ts';
 import { OracleAdapter } from './oracle/adapter.ts';
 import { PostgresAdapter } from './postgres/adapter.ts';
 import { RedisAdapter } from './redis/adapter.ts';
@@ -38,6 +39,8 @@ export const createAdapter = (config: SourceConfig): SourceAdapter => {
             return new RestAdapter(config);
         case 'sftp':
             return new SftpAdapter(config);
+        case 'mysql':
+            return new MysqlAdapter(config);
     }
 };
 

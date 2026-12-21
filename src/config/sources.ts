@@ -16,6 +16,7 @@ export const SOURCE_TYPES = [
     'kim',
     'rest',
     'sftp',
+    'mysql',
 ] as const;
 export type SourceType = (typeof SOURCE_TYPES)[number];
 
@@ -193,6 +194,18 @@ const schemas = {
         MAX_DEPTH: positiveInt.optional(),
         MAX_ENTRIES: positiveInt.optional(),
     }),
+    mysql: z.object({
+        ...common,
+        TYPE: z.literal('mysql'),
+        HOST: z.string().min(1),
+        PORT: port.optional(),
+        DATABASE: z.string().optional(),
+        USER: z.string().min(1),
+        PASSWORD: z.string().optional(),
+        AUTH: auth.optional(),
+        SSL: z.enum(['disable', 'no-verify', 'require', 'verify-full']).optional(),
+        ALLOW_ROUTINES: list.optional(),
+    }),
 } as const;
 
 /** Types that take `VAR_<NAME>` keys: values handed to the source's script, all treated as secrets. */
@@ -344,6 +357,19 @@ export interface RestSourceConfig extends CommonSourceConfig {
     azureAuth: { scope: string; origins: string[] } | undefined;
 }
 
+export interface MysqlSourceConfig extends CommonSourceConfig {
+    type: 'mysql';
+    host: string;
+    port: number;
+    database: string | undefined;
+    user: string;
+    password: string | undefined;
+    azureAuth: boolean;
+    ssl: 'disable' | 'no-verify' | 'require' | 'verify-full';
+    /** Upper-cased names of functions and views a query may use, with or without schema. */
+    allowRoutines: string[];
+}
+
 export interface SftpSourceConfig extends CommonSourceConfig {
     type: 'sftp';
     ssh: SshEndpoint;
@@ -364,7 +390,8 @@ export type SourceConfig =
     | RedisSourceConfig
     | KimSourceConfig
     | RestSourceConfig
-    | SftpSourceConfig;
+    | SftpSourceConfig
+    | MysqlSourceConfig;
 
 export interface SourceDefaults {
     maxQueryDurationMs: number;
@@ -669,6 +696,28 @@ export const buildSourceConfig = (
                 root: r.ROOT ?? '.',
                 maxDepth: r.MAX_DEPTH ?? 32,
                 maxEntries: r.MAX_ENTRIES ?? 1_000_000,
+            };
+        }
+        case 'mysql': {
+            const r = raw as Raw<'mysql'>;
+            const azureAuth = r.AUTH === 'azure';
+            const ssl = r.SSL ?? 'verify-full';
+            if (azureAuth && r.PASSWORD) throw new Error('AUTH=azure and PASSWORD exclude each other');
+            // the token is the password and goes over the wire as it is
+            if (azureAuth && (ssl === 'disable' || ssl === 'no-verify')) {
+                throw new Error('AUTH=azure needs a verified TLS connection (SSL=require or verify-full)');
+            }
+            return {
+                ...base,
+                type: 'mysql',
+                host: r.HOST,
+                port: r.PORT ?? 3306,
+                database: r.DATABASE,
+                user: r.USER,
+                password: r.PASSWORD,
+                azureAuth,
+                ssl,
+                allowRoutines: (r.ALLOW_ROUTINES ?? []).map((s) => s.toUpperCase()),
             };
         }
     }
