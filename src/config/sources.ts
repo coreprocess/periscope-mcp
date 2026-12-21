@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { parseIsoDuration } from '../core/duration.ts';
-import { compileRules } from '../sources/rest/guard.ts';
+import { type AllowRule, compileRules } from '../sources/rest/guard.ts';
 
 export const SOURCE_TYPES = [
     'postgres',
@@ -156,6 +156,9 @@ const schemas = {
         ...common,
         TYPE: z.literal('rest'),
         BASE_URL: z.string().url(),
+        AUTH: auth.optional(),
+        AUTH_SCOPE: z.string().min(1).optional(),
+        AUTH_ORIGINS: list.optional(),
         ALLOW: z.string().optional(),
         ALLOW_HEADERS: list.optional(),
         SCRIPT: z.string().optional(),
@@ -296,6 +299,8 @@ export interface RestSourceConfig extends CommonSourceConfig {
     maxResponseBytes: number;
     maxRequests: number;
     vars: Record<string, string>;
+    /** `AUTH=azure`: the scope of the server identity's token and the origins it is sent to. */
+    azureAuth: { scope: string; origins: string[] } | undefined;
 }
 
 export type SourceConfig =
@@ -345,6 +350,46 @@ const buildOracleConnectString = (raw: Raw<'oracle'>): string => {
     }
     if (!raw.SERVICE_NAME) throw new Error('needs SID or SERVICE_NAME together with HOST');
     return `${raw.HOST}:${portNumber}/${raw.SERVICE_NAME}`;
+};
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * `AUTH=azure` of a rest source: the token's scope and the origins that get the token. That is the origin of
+ * `BASE_URL` and whatever `AUTH_ORIGINS` adds; a token never travels unencrypted, except to the machine itself.
+ */
+const restAzureAuth = (
+    raw: Raw<'rest'>,
+    baseUrl: string,
+    rules: AllowRule[],
+    allowHeaders: string[]
+): RestSourceConfig['azureAuth'] => {
+    if (raw.AUTH !== 'azure') {
+        if (raw.AUTH_SCOPE || raw.AUTH_ORIGINS) throw new Error('AUTH_SCOPE and AUTH_ORIGINS need AUTH=azure');
+        return undefined;
+    }
+    if (!raw.AUTH_SCOPE) throw new Error('AUTH=azure needs AUTH_SCOPE, e.g. api://<client-id>/.default');
+    if (allowHeaders.includes('authorization')) {
+        throw new Error('ALLOW_HEADERS must not hold authorization with AUTH=azure: Periscope sets it');
+    }
+    const origins = [new URL(baseUrl).origin];
+    for (const entry of raw.AUTH_ORIGINS ?? []) {
+        if (!URL.canParse(entry) || new URL(entry).origin !== entry.replace(/\/$/, '')) {
+            throw new Error(`AUTH_ORIGINS entry '${entry}' must be an origin, e.g. https://files.example.com`);
+        }
+        const { origin } = new URL(entry);
+        if (!rules.some((rule) => rule.origin === origin)) {
+            throw new Error(`AUTH_ORIGINS entry '${entry}' is not the origin of any ALLOW rule`);
+        }
+        if (!origins.includes(origin)) origins.push(origin);
+    }
+    for (const origin of origins) {
+        const url = new URL(origin);
+        if (url.protocol !== 'https:' && !LOOPBACK_HOSTS.has(url.hostname)) {
+            throw new Error(`AUTH=azure sends a token to ${origin}, which must be https`);
+        }
+    }
+    return { scope: raw.AUTH_SCOPE, origins };
 };
 
 /** Converts validated raw keys into a typed source config. Throws plain Errors with a reason. */
@@ -515,18 +560,20 @@ export const buildSourceConfig = (
                 .split(/[,\n]/)
                 .map((rule) => rule.trim())
                 .filter((rule) => rule.length > 0);
-            compileRules(baseUrl, allow);
+            const rules = compileRules(baseUrl, allow);
+            const allowHeaders = (r.ALLOW_HEADERS ?? []).map((name) => name.toLowerCase());
             return {
                 ...base,
                 type: 'rest',
                 baseUrl,
                 allow,
-                allowHeaders: (r.ALLOW_HEADERS ?? []).map((name) => name.toLowerCase()),
+                allowHeaders,
                 script: r.SCRIPT,
                 guide: r.GUIDE,
                 maxResponseBytes: r.MAX_RESPONSE_BYTES ?? 64 * 1024 * 1024,
                 maxRequests: r.MAX_REQUESTS ?? 1000,
                 vars,
+                azureAuth: restAzureAuth(r, baseUrl, rules, allowHeaders),
             };
         }
     }

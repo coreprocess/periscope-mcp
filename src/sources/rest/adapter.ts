@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import type { Logger } from 'pino';
+import { Response } from 'undici';
 import { z } from 'zod';
 import type { RestSourceConfig } from '../../config/sources.ts';
 import { isPeriscopeError, PeriscopeError, QueryRejectedError, summaryOf, WireGuardError } from '../../core/errors.ts';
@@ -16,7 +17,9 @@ import type {
     SourceAdapter,
     SourceInfo,
 } from '../adapter.ts';
+import { AzureToken, serverIdentityTokens, type TokenRequest } from '../azure-token.ts';
 import { parseOptions, remaining } from '../common.ts';
+import { createSourceHttp, type SourceHttp } from '../http.ts';
 import {
     type AllowRule,
     compileRules,
@@ -161,15 +164,24 @@ export class RestAdapter implements SourceAdapter, FileProvider {
     readonly #rules: AllowRule[];
     readonly #agentHeaders: ReadonlySet<string>;
     readonly #vars: Readonly<Record<string, string>>;
+    readonly #http: SourceHttp;
+    /** `AUTH=azure`: the token of the server's identity and the origins it is sent to. */
+    readonly #token: AzureToken | undefined;
+    readonly #tokenOrigins: ReadonlySet<string>;
     /** Sizes counted for linked URLs whose source sends no length and whose link has none. */
     readonly #countedSizes = new Map<string, number>();
     #script: RestScript = {};
 
-    constructor(config: RestSourceConfig) {
+    constructor(config: RestSourceConfig, options: { tokenRequest?: TokenRequest } = {}) {
         this.config = config;
         this.#rules = compileRules(config.baseUrl, config.allow);
         this.#agentHeaders = new Set([...DEFAULT_AGENT_HEADERS, ...config.allowHeaders]);
         this.#vars = Object.freeze({ ...config.vars });
+        this.#http = createSourceHttp(config.maxQueryDurationMs);
+        this.#tokenOrigins = new Set(config.azureAuth?.origins);
+        this.#token = config.azureAuth
+            ? new AzureToken(config.azureAuth.scope, options.tokenRequest ?? serverIdentityTokens())
+            : undefined;
     }
 
     async init(_log: Logger): Promise<void> {
@@ -203,7 +215,9 @@ export class RestAdapter implements SourceAdapter, FileProvider {
                 ...(this.#script.check ? ['script check of every request'] : []),
             ],
             credential: 'unverified',
-            credentialNote: 'The API grants what its credential may do; the allowlist keeps requests to reads',
+            credentialNote: this.config.azureAuth
+                ? `Signs in as the server's Entra identity (scope ${this.config.azureAuth.scope}); the token goes only to ${this.config.azureAuth.origins.join(', ')}. The API grants what that identity may do; the allowlist keeps requests to reads`
+                : 'The API grants what its credential may do; the allowlist keeps requests to reads',
         };
     }
 
@@ -287,26 +301,62 @@ export class RestAdapter implements SourceAdapter, FileProvider {
         return prepared;
     }
 
+    /** One request on the wire, as it is. */
+    async #fetch(request: RestRequest, signal: AbortSignal): Promise<Response> {
+        try {
+            return await this.#http.fetch(request.url, {
+                method: request.method,
+                headers: request.headers,
+                ...(request.body === undefined ? {} : { body: request.body }),
+                redirect: 'manual',
+                signal,
+            });
+        } catch (error) {
+            if (signal.aborted) throw error;
+            throw new PeriscopeError('source_error', `Request failed: ${summaryOf(error)}`, undefined, {
+                cause: error,
+            });
+        }
+    }
+
+    /**
+     * Sends a guarded request. With `AUTH=azure`, a request to one of the token's origins carries the token of the
+     * server's identity, added here, after the script and the wire guard: no hook sees it, and no other origin gets
+     * it. A `401` is answered with one more attempt, with a token the API has not yet refused.
+     */
+    async #authorized(request: RestRequest, signal: AbortSignal): Promise<Response> {
+        const token = this.#token;
+        if (!token || !this.#tokenOrigins.has(new URL(request.url).origin)) return this.#fetch(request, signal);
+        if (request.headers.authorization !== undefined) {
+            throw new PeriscopeError(
+                'source_error',
+                'The request already carries an authorization header; with AUTH=azure Periscope sets it for this origin'
+            );
+        }
+        const bearer = (acquire: Promise<string>): Promise<string> =>
+            acquire.catch((error: unknown) => {
+                throw new PeriscopeError(
+                    'source_error',
+                    `No token for the server's identity: ${summaryOf(error)}`,
+                    undefined,
+                    { cause: error }
+                );
+            });
+        const send = (value: string): Promise<Response> =>
+            this.#fetch({ ...request, headers: { ...request.headers, authorization: `Bearer ${value}` } }, signal);
+        const first = await bearer(token.get());
+        const response = await send(first);
+        if (response.status !== 401) return response;
+        await response.body?.cancel();
+        return send(await bearer(token.replace(first)));
+    }
+
     /** Sends a request through the wire guard, following redirects hop by hop, each one guarded and prepared again. */
     async #send(request: RestRequest, signal: AbortSignal): Promise<Response> {
         let current = request;
         for (let hop = 0; ; hop++) {
             const prepared = await this.#prepare(current, signal);
-            let response: Response;
-            try {
-                response = await fetch(prepared.url, {
-                    method: prepared.method,
-                    headers: prepared.headers,
-                    ...(prepared.body === undefined ? {} : { body: prepared.body }),
-                    redirect: 'manual',
-                    signal,
-                });
-            } catch (error) {
-                if (signal.aborted) throw error;
-                throw new PeriscopeError('source_error', `Request failed: ${summaryOf(error)}`, undefined, {
-                    cause: error,
-                });
-            }
+            const response = await this.#authorized(prepared, signal);
             const location = response.headers.get('location');
             if (!REDIRECTS.has(response.status) || !location) return response;
             await response.body?.cancel();
@@ -494,6 +544,6 @@ export class RestAdapter implements SourceAdapter, FileProvider {
     }
 
     async close(): Promise<void> {
-        // nothing to close: every request is a fetch of its own
+        await this.#http.close();
     }
 }

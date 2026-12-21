@@ -7,6 +7,7 @@ import { QueryRejectedError } from '../../src/core/errors.ts';
 import { nullLoggers } from '../../src/core/logger.ts';
 import { decodeFileReference } from '../../src/results/files.ts';
 import { createHttpApp } from '../../src/server/http.ts';
+import type { TokenRequest } from '../../src/sources/azure-token.ts';
 import { SourceRegistry } from '../../src/sources/registry.ts';
 import { RestAdapter } from '../../src/sources/rest/adapter.ts';
 import { createResultHarness, type ResultHarness } from '../helpers/results.ts';
@@ -34,6 +35,10 @@ interface Mock {
     /** Responses of /v1/files/stalled.bin still open: they send a first chunk and then nothing. */
     stalled: number;
     expireTokens(): void;
+    /** Tokens of the server identity that /v1/identity/… accepts. */
+    identityTokens: Set<string>;
+    /** The other origin of the same server: `localhost` instead of `127.0.0.1`. */
+    otherOrigin: string;
 }
 
 const readBody = async (req: IncomingMessage): Promise<string> => {
@@ -50,6 +55,7 @@ const startMock = async (): Promise<Mock> => {
         signIns: 0,
         stalled: 0,
         expireTokens: () => tokens.clear(),
+        identityTokens: new Set<string>(),
     } as unknown as Mock;
     const json = (res: ServerResponse, status: number, body: unknown) => {
         res.writeHead(status, { 'content-type': 'application/json' });
@@ -98,7 +104,11 @@ const startMock = async (): Promise<Mock> => {
                 json(res, 200, { access_token: token, token_type: 'Bearer', expires_in: 3600 });
                 return;
             }
-            const isRead = method === 'GET' || method === 'HEAD' || (method === 'POST' && path === '/v1/search');
+            const isRead =
+                method === 'GET' ||
+                method === 'HEAD' ||
+                (method === 'POST' && path === '/v1/search') ||
+                (method === 'POST' && path === '/v1/soap' && !body.includes('DeletePolicy'));
             if (!isRead || path.startsWith('/v1/admin/')) {
                 mock.writes.push(`${method} ${path}`);
                 json(res, 200, { changed: true });
@@ -113,7 +123,31 @@ const startMock = async (): Promise<Mock> => {
                 json(res, 200, { results: [0, 1].map((i) => ({ page, i })), page, pages: PAGES });
                 return;
             }
+            if (path.startsWith('/v1/identity/')) {
+                const authorization = req.headers.authorization ?? null;
+                const echo = { authorization, host: req.headers.host, sawToken: req.headers['x-saw-token'] ?? null };
+                if (path === '/v1/identity/open') {
+                    json(res, 200, echo);
+                    return;
+                }
+                if (!mock.identityTokens.has((authorization ?? '').replace(/^Bearer /, ''))) {
+                    json(res, 401, { error: 'invalid_token' });
+                    return;
+                }
+                if (path === '/v1/identity/elsewhere') {
+                    res.writeHead(302, { location: `${mock.otherOrigin}/v1/identity/open` });
+                    res.end();
+                    return;
+                }
+                if (path === '/v1/identity/report.pdf') ranged(req, res, PDF);
+                else json(res, 200, echo);
+                return;
+            }
             switch (path) {
+                case '/v1/soap':
+                    res.writeHead(200, { 'content-type': 'text/xml' });
+                    res.end(JSON.stringify({ body, checked: req.headers['x-check-saw'] ?? null }));
+                    return;
                 case '/v1/items':
                     json(res, 200, [{ id: 1 }, { id: 2 }, { id: 3 }]);
                     return;
@@ -171,6 +205,7 @@ const startMock = async (): Promise<Mock> => {
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     mock.server = server;
     mock.origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    mock.otherOrigin = mock.origin.replace('127.0.0.1', 'localhost');
     return mock;
 };
 
@@ -226,15 +261,38 @@ describe('rest source', () => {
     let plain: RestAdapter;
     let scripted: RestAdapter;
 
-    const adapterOf = async (keys: Record<string, string>): Promise<RestAdapter> => {
+    const adapterOf = async (keys: Record<string, string>, tokenRequest?: TokenRequest): Promise<RestAdapter> => {
         const env: Record<string, string> = { PERISCOPE_SOURCE_N: '1', PERISCOPE_SOURCE_0_TYPE: 'rest' };
         for (const [key, value] of Object.entries({ NAME: 'api', BASE_URL: `${mock.origin}/v1`, ...keys })) {
             env[`PERISCOPE_SOURCE_0_${key}`] = value;
         }
         const [config] = parseSources(env, { maxQueryDurationMs: 30_000, maxResultBytes: 1024 ** 3 });
-        const adapter = new RestAdapter(config as never);
+        const adapter = new RestAdapter(config as never, tokenRequest ? { tokenRequest } : {});
         await adapter.init(nullLoggers().log);
         return adapter;
+    };
+    /** A stand-in for the server's identity: every token request is recorded and answered with a new token. */
+    const identityOf = (lifetimeMs = 3_600_000) => {
+        const requests: { scope: string; fresh: boolean }[] = [];
+        const tokenRequest: TokenRequest = async (scope, fresh) => {
+            requests.push({ scope, fresh });
+            const token = `id-${mock.identityTokens.size + 1}`;
+            mock.identityTokens.add(token);
+            return { token, expiresOnTimestamp: Date.now() + lifetimeMs };
+        };
+        return { requests, tokenRequest };
+    };
+    const identityKeys = (keys: Record<string, string> = {}) => ({
+        AUTH: 'azure',
+        AUTH_SCOPE: 'api://reports/.default',
+        ALLOW: `GET /identity/**, GET ${mock.otherOrigin}/v1/identity/open`,
+        ...keys,
+    });
+    const rowsOf = async (adapter: RestAdapter, query: string, columns: string[]) => {
+        const resultId = await harness.run(adapter, query);
+        const { manifest } = await harness.service.snapshot(resultId);
+        assert.equal(manifest.status, 'succeeded', JSON.stringify(manifest.error));
+        return (await harness.service.readRows(resultId, 0, 10, columns)).rows;
     };
     const scriptKeys = () => ({
         ALLOW: 'GET /secure/**',
@@ -492,5 +550,152 @@ describe('rest source', () => {
         const chunks: Buffer[] = [];
         for await (const chunk of content.stream) chunks.push(chunk as Buffer);
         assert.deepEqual(Buffer.concat(chunks), STREAM);
+    });
+
+    it('signs requests in as the server identity, with a token the script never sees', async () => {
+        const identity = identityOf();
+        const adapter = await adapterOf(
+            identityKeys({
+                SCRIPT: `export function prepare(request) {
+                    request.headers['x-saw-token'] = String('authorization' in request.headers);
+                }
+                export async function transform(response, { request }) {
+                    return [{ ...(await response.json()), inTransform: 'authorization' in request.headers }];
+                }`,
+            }),
+            identity.tokenRequest
+        );
+        const columns = ['authorization', 'sawToken', 'inTransform'];
+        const [first] = await rowsOf(adapter, 'GET /identity/me', columns);
+        assert.deepEqual(first, [`Bearer ${[...mock.identityTokens].at(-1)}`, 'false', false]);
+        // the token is held: further requests ask for no new one
+        assert.deepEqual(await rowsOf(adapter, 'GET /identity/me', columns), [first]);
+        assert.deepEqual(identity.requests, [{ scope: 'api://reports/.default', fresh: false }]);
+        assert.match(adapter.info().credentialNote ?? '', /api:\/\/reports\/\.default.*only to http:\/\/127\.0\.0\.1/);
+    });
+
+    it('answers a 401 with exactly one more attempt, with a new token', async () => {
+        const identity = identityOf();
+        const adapter = await adapterOf(identityKeys(), identity.tokenRequest);
+        await rowsOf(adapter, 'GET /identity/me', ['authorization']);
+        // the API no longer accepts the token Periscope holds
+        mock.identityTokens.clear();
+        let sent = mock.requests;
+        const [row] = await rowsOf(adapter, 'GET /identity/me', ['authorization']);
+        assert.equal(mock.requests - sent, 2);
+        assert.deepEqual(row, [`Bearer ${[...mock.identityTokens].at(-1)}`]);
+        assert.deepEqual(
+            identity.requests.map((request) => request.fresh),
+            [false, true]
+        );
+        // an API that refuses the new token as well gets no third request
+        const refused = await adapterOf(identityKeys(), async () => ({
+            token: 'not-accepted',
+            expiresOnTimestamp: Date.now() + 3_600_000,
+        }));
+        sent = mock.requests;
+        const manifest = await manifestOf(refused, 'GET /identity/me');
+        assert.equal(manifest.status, 'failed');
+        assert.match(manifest.error?.message ?? '', /HTTP 401/);
+        assert.equal(mock.requests - sent, 2);
+    });
+
+    it('asks for a new token before the held one expires', async () => {
+        const identity = identityOf(4 * 60_000);
+        const adapter = await adapterOf(identityKeys(), identity.tokenRequest);
+        const tokens = new Set<unknown>();
+        for (let i = 0; i < 2; i++) tokens.add((await rowsOf(adapter, 'GET /identity/me', ['authorization']))[0]?.[0]);
+        assert.equal(tokens.size, 2);
+        assert.deepEqual(
+            identity.requests.map((request) => request.fresh),
+            [false, false]
+        );
+    });
+
+    it('sends the token to no other origin, unless AUTH_ORIGINS names it', async () => {
+        const identity = identityOf();
+        const adapter = await adapterOf(identityKeys(), identity.tokenRequest);
+        const columns = ['authorization', 'host'];
+        const otherHost = new URL(mock.otherOrigin).host;
+        // a redirect to another origin, and a request written for it
+        assert.deepEqual(await rowsOf(adapter, 'GET /identity/elsewhere', columns), [[null, otherHost]]);
+        assert.deepEqual(await rowsOf(adapter, `GET ${mock.otherOrigin}/v1/identity/open`, columns), [
+            [null, otherHost],
+        ]);
+        const both = await adapterOf(identityKeys({ AUTH_ORIGINS: mock.otherOrigin }), identity.tokenRequest);
+        const [row] = await rowsOf(both, 'GET /identity/elsewhere', columns);
+        assert.match(String(row?.[0]), /^Bearer id-/);
+        assert.equal(row?.[1], otherHost);
+    });
+
+    it('reads linked files with the token, and refuses an authorization header of the script', async () => {
+        const identity = identityOf();
+        const adapter = await adapterOf(identityKeys(), identity.tokenRequest);
+        const [row] = await rowsOf(adapter, 'GET /identity/report.pdf', ['contentType', 'size']);
+        assert.deepEqual(row, ['application/pdf', PDF.length]);
+        const content = await adapter.openFile(linkOf(`${mock.origin}/v1/identity/report.pdf`, 'report.pdf'), {
+            offset: 10,
+            length: 20,
+        });
+        const chunks: Buffer[] = [];
+        for await (const chunk of content.stream) chunks.push(chunk as Buffer);
+        assert.deepEqual(Buffer.concat(chunks), PDF.subarray(10, 30));
+        const own = await adapterOf(
+            identityKeys({
+                SCRIPT: `export function prepare(request) { request.headers.authorization = 'Bearer own'; }`,
+            }),
+            identity.tokenRequest
+        );
+        const sent = mock.requests;
+        const manifest = await manifestOf(own, 'GET /identity/me');
+        assert.match(manifest.error?.message ?? '', /already carries an authorization header/);
+        assert.equal(mock.requests, sent);
+    });
+
+    it('shows check the body as the agent wrote it, before prepare changes anything', async () => {
+        // a SOAP API: every operation is a POST on one path, and check tells reads from writes by the body
+        const soap = await adapterOf({
+            ALLOW: 'POST /soap',
+            ALLOW_HEADERS: 'soapaction',
+            SCRIPT: `
+                const READS = new Set(['GetPolicy', 'FindClaims']);
+                const ENVELOPE = /^\\s*(?:<\\?xml[^>]*\\?>\\s*)?<([\\w.-]+):Envelope\\b[^>]*>\\s*<\\1:Body>\\s*<(?:[\\w.-]+:)?([\\w.-]+)[\\s/>]/;
+                let seen;
+                export function check(request) {
+                    seen = request.body;
+                    const operation = ENVELOPE.exec(request.body ?? '')?.[2];
+                    if (!READS.has(operation)) throw new Error('SOAP operation ' + (operation ?? '(not recognised)') + ' is not allowed');
+                    const action = request.headers.soapaction;
+                    if (action !== undefined && !action.endsWith('/' + operation + '"')) throw new Error('SOAPAction names another operation');
+                }
+                export function prepare(request) {
+                    request.headers['x-check-saw'] = btoa(seen);
+                    request.body = request.body.replace('<soap:Body>', '<soap:Body><!-- prepared -->');
+                }
+                export async function transform(response) { return [JSON.parse(await response.text())]; }`,
+        });
+        const envelope = (operation: string) =>
+            `<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">\n  <soap:Body>\n    <p:${operation} xmlns:p="urn:policies"><p:id>4711</p:id></p:${operation}>\n  </soap:Body>\n</soap:Envelope>\n`;
+        const request = (operation: string, action = operation) =>
+            `POST /soap\ncontent-type: text/xml\nsoapaction: "urn:policies/${action}"\n\n${envelope(operation)}`;
+        const [row] = await rowsOf(soap, request('GetPolicy'), ['body', 'checked']);
+        assert.equal(Buffer.from(String(row?.[1]), 'base64').toString(), envelope('GetPolicy'));
+        assert.equal(row?.[0], envelope('GetPolicy').replace('<soap:Body>', '<soap:Body><!-- prepared -->'));
+        const sent = mock.requests;
+        for (const query of [
+            request('DeletePolicy'),
+            request('GetPolicy', 'DeletePolicy'),
+            // a writing operation behind a comment, a header block or a second envelope is not recognised as a read
+            request('GetPolicy').replace('<soap:Body>', '<soap:Body><!-- --><p:DeletePolicy xmlns:p="urn:policies"/>'),
+            request('GetPolicy')
+                .replace('<soap:Body>', '<soap:Header><p:GetPolicy xmlns:p="urn:policies"/></soap:Header><soap:Body>')
+                .replace(
+                    '<p:GetPolicy xmlns:p="urn:policies"><p:id>4711</p:id></p:GetPolicy>',
+                    '<p:DeletePolicy xmlns:p="urn:policies"/>'
+                ),
+        ]) {
+            await assert.rejects(soap.validate(query, undefined, {}), QueryRejectedError, query);
+        }
+        assert.equal(mock.requests, sent);
     });
 });

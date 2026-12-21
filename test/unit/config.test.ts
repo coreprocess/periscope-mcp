@@ -134,6 +134,48 @@ describe('source configuration', () => {
         );
     });
 
+    it('parses the identity sign-in of rest sources and refuses a token that would leave unprotected', () => {
+        const rest = (keys: Record<string, string>) => {
+            const env: Record<string, string> = { PERISCOPE_SOURCE_N: '1' };
+            const all = { NAME: 'api', TYPE: 'rest', BASE_URL: 'https://api.example.com/v1', ...keys };
+            for (const [key, value] of Object.entries(all)) env[`PERISCOPE_SOURCE_0_${key}`] = value;
+            return parseSources(env, defaults)[0];
+        };
+        const plain = rest({});
+        assert.ok(plain?.type === 'rest');
+        assert.equal(plain.azureAuth, undefined);
+        const signedIn = rest({
+            AUTH: 'azure',
+            AUTH_SCOPE: 'api://11111111-2222-3333-4444-555555555555/.default',
+            ALLOW: 'GET /documents/**, GET https://files.example.com/**',
+            AUTH_ORIGINS: 'https://files.example.com',
+        });
+        assert.ok(signedIn?.type === 'rest');
+        assert.deepEqual(signedIn.azureAuth, {
+            scope: 'api://11111111-2222-3333-4444-555555555555/.default',
+            origins: ['https://api.example.com', 'https://files.example.com'],
+        });
+        const scope = { AUTH: 'azure', AUTH_SCOPE: 'https://api.example.com/.default' };
+        for (const [keys, reason] of [
+            [{ AUTH: 'azure' }, /AUTH_SCOPE/],
+            [{ AUTH_SCOPE: 'https://api.example.com/.default' }, /need AUTH=azure/],
+            [{ AUTH_ORIGINS: 'https://files.example.com' }, /need AUTH=azure/],
+            [{ ...scope, BASE_URL: 'http://api.example.com/v1' }, /must be https/],
+            [{ ...scope, ALLOW_HEADERS: 'Authorization' }, /ALLOW_HEADERS/],
+            [{ ...scope, AUTH_ORIGINS: 'https://files.example.com' }, /not the origin of any ALLOW rule/],
+            [{ ...scope, ALLOW: 'GET https://files.example.com/**', AUTH_ORIGINS: 'files.example.com' }, /origin/],
+            [
+                { ...scope, ALLOW: 'GET https://files.example.com/**', AUTH_ORIGINS: 'https://files.example.com/a' },
+                /must be an origin/,
+            ],
+            [{ ...scope, ALLOW: 'GET http://files.example.com/**', AUTH_ORIGINS: 'http://files.example.com' }, /https/],
+        ] as const) {
+            expectConfigError(() => rest(keys), reason);
+        }
+        // a token may go to the machine itself without TLS (a sidecar, a test)
+        assert.ok(rest({ ...scope, BASE_URL: 'http://localhost:8080' }));
+    });
+
     it('parses rest sources with rules, headers and script variables', () => {
         const [source] = parseSources(
             {

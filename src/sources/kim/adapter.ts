@@ -357,7 +357,7 @@ export class KimAdapter implements SourceAdapter {
     }
 
     async close(): Promise<void> {
-        // fetch keeps no connections that need closing
+        await this.#client.close();
     }
 }
 

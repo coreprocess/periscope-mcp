@@ -15,6 +15,7 @@ import type {
     TabularStream,
 } from '../adapter.ts';
 import { parseOptions, remaining } from '../common.ts';
+import { createSourceHttp, type SourceHttp } from '../http.ts';
 
 /**
  * Log Analytics (and workspace-based Application Insights) through the query REST API.
@@ -129,11 +130,13 @@ export const mapKqlColumn = (column: KqlColumn): MappedKql => {
 export class LogAnalyticsAdapter implements SourceAdapter {
     readonly config: LogAnalyticsSourceConfig;
     readonly #tokenProvider: TokenProvider | undefined;
+    readonly #http: SourceHttp;
     #token: TokenProvider | undefined;
 
     constructor(config: LogAnalyticsSourceConfig, options: { tokenProvider?: TokenProvider } = {}) {
         this.config = config;
         this.#tokenProvider = options.tokenProvider;
+        this.#http = createSourceHttp(config.maxQueryDurationMs);
     }
 
     async init(_log: Logger): Promise<void> {
@@ -161,7 +164,7 @@ export class LogAnalyticsAdapter implements SourceAdapter {
         }
         if (!this.#token) throw new PeriscopeError('internal', `Source '${this.config.name}' is not initialized`);
         const waitSeconds = Math.max(Math.min(Math.floor(timeoutMs / 1000), 600), 1);
-        const response = await fetch(url, {
+        const response = await this.#http.fetch(url, {
             method: 'POST',
             headers: {
                 authorization: `Bearer ${await this.#token()}`,
@@ -298,6 +301,6 @@ export class LogAnalyticsAdapter implements SourceAdapter {
     }
 
     async close(): Promise<void> {
-        // stateless HTTP calls; nothing to close
+        await this.#http.close();
     }
 }

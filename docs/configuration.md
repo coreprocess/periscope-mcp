@@ -60,7 +60,7 @@ Keys for every source:
 | Key | Description |
 |---|---|
 | `DESCRIPTION` | Shown to the agent in `list_sources`; describe what the data is |
-| `MAX_QUERY_DURATION` | ISO 8601 duration, overrides the global default |
+| `MAX_QUERY_DURATION` | ISO 8601 duration, overrides the global default. For sources queried over HTTP (`loganalytics`, `resourcegraph`, `kim`, `rest`) it is also how long Periscope waits for an answer; Log Analytics itself ends a query after ten minutes |
 | `MAX_RESULT_BYTES` | Overrides the global default |
 
 `AUTH=azure` uses `DefaultAzureCredential`: the managed identity in Azure, `az login` locally.
@@ -140,7 +140,7 @@ Authentication is always Entra (`DefaultAzureCredential`) with the role *Log Ana
 | `MANAGEMENT_GROUPS` | Alternative: comma-separated management group IDs |
 | `ENDPOINT` | Default `https://management.azure.com` (other clouds); only its origin is used |
 
-Without `SUBSCRIPTIONS` or `MANAGEMENT_GROUPS`, queries cover every subscription the identity may read. Authentication is always Entra (`DefaultAzureCredential`) with a Resource Manager token. Assign read roles only: *Reader* on the subscriptions or management groups in scope, and *Security Reader* to see Defender for Cloud (`securityresources`). Periscope sends the token to the Resource Graph query endpoint only.
+Without `SUBSCRIPTIONS` or `MANAGEMENT_GROUPS`, queries cover every subscription the identity may read. Within its scope, Resource Graph returns only the resources the identity has read access to: an identity with a narrow role gets correspondingly few rows. Authentication is always Entra (`DefaultAzureCredential`) with a Resource Manager token. Assign read roles only: *Reader* on the subscriptions or management groups in scope, and *Security Reader* to see Defender for Cloud (`securityresources`). Periscope sends the token to the Resource Graph query endpoint only.
 
 ### `redis`
 
@@ -171,6 +171,9 @@ Any HTTP API. The query is one HTTP request; the response body becomes the docum
 | Key | Description |
 |---|---|
 | `BASE_URL` | Required. Base URL of the API, e.g. `https://api.example.com/v1`; request paths starting with `/` are appended to it |
+| `AUTH` | `azure`: every request to the origin of `BASE_URL` carries an Entra token of Periscope's identity as `Authorization: Bearer …`. Needs `AUTH_SCOPE`, and a `BASE_URL` on `https` (plain `http` only to `localhost`) |
+| `AUTH_SCOPE` | The scope of that token: `api://<client-id>/.default` for an API with its own app registration, `https://<host>/.default` for services addressed by host (Dataverse, Microsoft Graph, Resource Manager) |
+| `AUTH_ORIGINS` | Comma-separated further origins that get the same token, e.g. `https://files.example.com`; each must be the origin of an `ALLOW` rule. Default: none, so a request or a redirect to another origin goes without the token |
 | `ALLOW` | The requests Periscope may send, as `METHOD pattern` rules separated by commas or line breaks; default `GET /**`. A pattern is a path under `BASE_URL` or an absolute URL for another origin; `*` matches within a path segment, `**` across segments, a pattern without wildcards matches exactly. `HEAD` is allowed wherever `GET` is. Allow only reads (concept §7.1 C). |
 | `ALLOW_HEADERS` | Comma-separated headers agents may set, besides `accept`, `accept-language`, `content-type`, `if-none-match` and `if-modified-since`. Method override headers are never allowed. |
 | `SCRIPT` | An ES module exporting any of `check`, `prepare` and `transform`: rejects requests, adds credentials, pages and shapes responses (concept §4.2) |
@@ -180,6 +183,41 @@ Any HTTP API. The query is one HTTP request; the response body becomes the docum
 | `MAX_REQUESTS` | Most requests one query may send, pages and retries included; default `1000` |
 
 The script is trusted configuration: its own `fetch` calls, such as a sign-in, are not checked against `ALLOW`. Every request that carries the agent's query is.
+
+**Signing in as Periscope's identity (`AUTH=azure`).** For APIs that expect an Entra token of the caller: an API behind an app registration that checks an app role, the Dataverse Web API of a CRM, Microsoft Graph, Azure AI Search, Resource Manager.
+
+```bash
+PERISCOPE_SOURCE_0_NAME=archive
+PERISCOPE_SOURCE_0_TYPE=rest
+PERISCOPE_SOURCE_0_BASE_URL=https://archive.example.com/api
+PERISCOPE_SOURCE_0_AUTH=azure
+PERISCOPE_SOURCE_0_AUTH_SCOPE=api://11111111-2222-3333-4444-555555555555/.default
+PERISCOPE_SOURCE_0_ALLOW=GET /documents/*, GET /documents/*/content
+```
+
+- The token is held and replaced five minutes before it expires. A `401` is answered with one more attempt, with a token requested anew; that attempt does not count towards `MAX_REQUESTS`.
+- Periscope adds the token after `prepare` and after the allowlist check, as the last step before the request leaves. No hook of the script sees it, and `context.request` in `transform` does not hold it. A request that already carries an `authorization` header for one of the token's origins fails, and `ALLOW_HEADERS` must not list `authorization`.
+- A script gets no tokens of the identity for other scopes. An API with another audience is another source.
+- Linked files (binary responses) are read with the token as well, when their URL is on one of the token's origins.
+- The identity needs what the API asks for and no more: the app role the API checks, assigned to the managed identity's service principal; an application user with a read-only security role (Dataverse); read permissions only (Microsoft Graph application permissions such as `Sites.Selected` with read, *Search Index Data Reader*, *Reader*).
+
+**SOAP.** A SOAP API is a `rest` source: every operation is a `POST` on one path, so the path says nothing about whether a request reads. `check` decides by the body. It runs in `query` and again before every request is sent, each time before `prepare`, and sees the request as the agent wrote it: method, URL, the agent's headers, and the body unchanged except that `CRLF` line breaks arrive as `LF`.
+
+```js
+const READS = new Set(['GetPolicy', 'FindClaims']);
+// the envelope, then its body at once (no header block, no comment), then the operation element
+const ENVELOPE = /^\s*(?:<\?xml[^>]*\?>\s*)?<([\w.-]+):Envelope\b[^>]*>\s*<\1:Body>\s*<(?:[\w.-]+:)?([\w.-]+)[\s/>]/;
+
+export function check(request) {
+    const operation = ENVELOPE.exec(request.body ?? '')?.[2];
+    if (!READS.has(operation)) throw new Error(`SOAP operation ${operation ?? '(not recognised)'} is not allowed`);
+    // an API that picks the operation by the SOAPAction header must find the same one there
+    const action = request.headers.soapaction;
+    if (action !== undefined && !action.endsWith(`/${operation}"`)) throw new Error('SOAPAction names another operation');
+}
+```
+
+with `ALLOW=POST /service` and, where the API needs it, `ALLOW_HEADERS=soapaction`. The pattern is anchored at the start and accepts only what it recognises: an envelope that begins with a header block, a comment or anything else is rejected, because the API might read another operation from it than the one checked. List only operations the API documents as reads.
 
 ## Query options and parameters
 

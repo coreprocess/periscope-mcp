@@ -1,5 +1,7 @@
+import type { RequestInit, Response } from 'undici';
 import type { KimSourceConfig } from '../../config/sources.ts';
 import { PeriscopeError, WireGuardError } from '../../core/errors.ts';
+import { createSourceHttp, type SourceHttp } from '../http.ts';
 
 /**
  * The only way the kim source talks to KIM. Every request passes `isAllowedKimRequest`
@@ -64,18 +66,24 @@ const errorBody = (text: string): KimErrorBody | undefined => {
 
 export class KimClient {
     readonly #config: KimSourceConfig;
+    readonly #http: SourceHttp;
     #token: { value: string; renewAt: number } | undefined;
     #exchanging: Promise<string> | undefined;
 
     constructor(config: KimSourceConfig) {
         this.#config = config;
+        this.#http = createSourceHttp(config.maxQueryDurationMs);
+    }
+
+    close(): Promise<void> {
+        return this.#http.close();
     }
 
     async #send(method: string, url: string, init: RequestInit): Promise<Response> {
         if (!isAllowedKimRequest(this.#config, method, url)) {
             throw new WireGuardError(this.#config.name, `${method} ${new URL(url).pathname}`);
         }
-        return fetch(url, { ...init, method, redirect: 'error' });
+        return this.#http.fetch(url, { ...init, method, redirect: 'error' });
     }
 
     async #exchange(): Promise<string> {

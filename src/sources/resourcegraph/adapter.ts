@@ -13,6 +13,7 @@ import type {
     SourceInfo,
 } from '../adapter.ts';
 import { parseOptions, remaining } from '../common.ts';
+import { createSourceHttp, type SourceHttp } from '../http.ts';
 
 /**
  * Azure Resource Graph through its query REST API. The API has no write operations; Periscope
@@ -93,11 +94,13 @@ export const errorText = (error: GraphPage['error'], status: number): string => 
 export class ResourceGraphAdapter implements SourceAdapter {
     readonly config: ResourceGraphSourceConfig;
     readonly #tokenProvider: TokenProvider | undefined;
+    readonly #http: SourceHttp;
     #token: TokenProvider | undefined;
 
     constructor(config: ResourceGraphSourceConfig, options: { tokenProvider?: TokenProvider } = {}) {
         this.config = config;
         this.#tokenProvider = options.tokenProvider;
+        this.#http = createSourceHttp(config.maxQueryDurationMs);
     }
 
     async init(_log: Logger): Promise<void> {
@@ -129,7 +132,7 @@ export class ResourceGraphAdapter implements SourceAdapter {
             options: { resultFormat: 'objectArray', $top: PAGE_ROWS, ...(skipToken ? { $skipToken: skipToken } : {}) },
         });
         for (let attempt = 0; ; attempt++) {
-            const response = await fetch(url, {
+            const response = await this.#http.fetch(url, {
                 method: 'POST',
                 headers: { authorization: `Bearer ${await this.#token()}`, 'content-type': 'application/json' },
                 body,
@@ -239,6 +242,6 @@ export class ResourceGraphAdapter implements SourceAdapter {
     }
 
     async close(): Promise<void> {
-        // stateless HTTP calls; nothing to close
+        await this.#http.close();
     }
 }
