@@ -8,7 +8,7 @@ import { nullLoggers } from '../../src/core/logger.ts';
 import { readFileWindow } from '../../src/results/file-window.ts';
 import { KimAdapter } from '../../src/sources/kim/adapter.ts';
 import { KimClient } from '../../src/sources/kim/client.ts';
-import { createResultHarness, type ResultHarness } from '../helpers/results.ts';
+import { createResultHarness, noLimit, type ResultHarness } from '../helpers/results.ts';
 
 /**
  * A mock of the KIM HTTP API with the request and answer shapes of a real kim-server:
@@ -180,7 +180,18 @@ const startMock = async (): Promise<Mock> => {
                 });
             }
             if (req.method === 'POST' && path === '/rpc/collection/listCollections') {
-                const { parent } = (JSON.parse(body) as { json: { parent: string | null } }).json;
+                const { parent, after } = (JSON.parse(body) as { json: { parent: string | null; after?: string } })
+                    .json;
+                if (parent === ORDERS) {
+                    // more than one level lists, in two pages
+                    const start = Number(after ?? 0);
+                    const entries = Array.from({ length: start ? 101 : 400 }, (_, i) => ({
+                        id: `sub-${start + i}`,
+                        name: `sub-${start + i}`,
+                        parent,
+                    }));
+                    return json(res, 200, { json: { entries, ...(start ? {} : { next: '400' }) } });
+                }
                 const entries =
                     parent === null
                         ? [
@@ -288,18 +299,25 @@ describe('kim source (mock API)', () => {
     const orders = () => `${mock.origin}/${STAGE}/orders`;
 
     it('describes collections, the types in a collection and a type', async () => {
-        const root = (await adapter.describe(undefined, undefined)) as { collections: { name: string }[] };
+        const root = (await adapter.describe(undefined, undefined, noLimit)) as { collections: { name: string }[] };
         assert.deepEqual(
             root.collections.map((c) => c.name),
             ['orders', 'big', 'files']
         );
-        const collection = (await adapter.describe('orders', undefined)) as {
+        const collection = (await adapter.describe('orders', undefined, noLimit)) as {
+            collection: { id: string };
+            collections: unknown[];
+            truncated: boolean;
             types: { type: string; objects: number }[];
         };
+        assert.deepEqual([collection.collections.length, collection.truncated], [500, true]);
+        const last = await adapter.describe('orders', 'sub-500', noLimit);
+        assert.deepEqual(last.collections, [{ id: 'sub-500', name: 'sub-500', parent: collection.collection.id }]);
+        assert.equal(last.truncated, false);
         assert.deepEqual(collection.types, [
             { type: 'order', typeUrl: `${mock.origin}/${STAGE_ID}/9zzzz-0000-0000v/${ORDER_TYPE}@1`, objects: COUNT },
         ]);
-        const type = (await adapter.describe('orders/order', undefined)) as {
+        const type = (await adapter.describe('orders/order', undefined, noLimit)) as {
             properties: { id: string; type: string }[];
         };
         assert.deepEqual(

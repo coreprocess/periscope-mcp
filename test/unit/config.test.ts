@@ -101,6 +101,23 @@ describe('source configuration', () => {
         );
     });
 
+    it('takes no source that is named like a tool for results', () => {
+        const named = (name: string) => () =>
+            parseSources(
+                {
+                    PERISCOPE_SOURCE_N: '1',
+                    PERISCOPE_SOURCE_0_NAME: name,
+                    PERISCOPE_SOURCE_0_TYPE: 'postgres',
+                    PERISCOPE_SOURCE_0_URL: 'postgres://u:p@db/app',
+                },
+                defaults
+            );
+        for (const name of ['get_result', 'read_result', 'cancel_query']) {
+            assert.throws(named(name), /name of a tool for results/, name);
+        }
+        assert.doesNotThrow(named('results'));
+    });
+
     it('parses kim sources and normalizes origins', () => {
         const [kim] = parseSources(
             {

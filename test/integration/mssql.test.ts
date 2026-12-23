@@ -6,6 +6,7 @@ import type { MssqlSourceConfig } from '../../src/config/sources.ts';
 import { QueryRejectedError } from '../../src/core/errors.ts';
 import { nullLoggers } from '../../src/core/logger.ts';
 import { MssqlAdapter } from '../../src/sources/mssql/adapter.ts';
+import { abortAtManyMoments } from '../helpers/cancel.ts';
 import { createResultHarness, type ResultHarness } from '../helpers/results.ts';
 
 // SQL Server 2022 is amd64 only; Azure SQL Edge runs the same engine on arm64.
@@ -418,6 +419,20 @@ describe('mssql source', () => {
         assert.equal((await harness.service.readRows(after, 0, 1, undefined)).rows[0]?.[0], 12_001);
     });
 
+    it('ends a query whenever it is aborted', async () => {
+        const adapter = adapters.get('reader:') as MssqlAdapter;
+        const slow = await adapter.validate(
+            'SELECT COUNT_BIG(*) AS n FROM dbo.orders a CROSS JOIN dbo.orders b CROSS JOIN dbo.orders c WHERE a.id + b.id > c.id',
+            {},
+            {}
+        );
+        const runs = await abortAtManyMoments(adapter, slow, { runs: 60, overMs: 30 });
+        assert.deepEqual(
+            runs.filter((run) => run.endedAfter > 2_000),
+            []
+        );
+    });
+
     it('describes schemas, objects and columns', async () => {
         const adapter = adapters.get('reader:') as MssqlAdapter;
         const schemas = (await adapter.describe(undefined, undefined)) as { schemas: { name: string }[] };
@@ -435,5 +450,23 @@ describe('mssql source', () => {
         assert.equal(table.keys[0]?.kind, 'PRIMARY_KEY_CONSTRAINT');
         const view = (await adapter.describe('dbo.v_plain', undefined)) as { viewDefinition: string };
         assert.match(view.viewDefinition, /f_plain/);
+    });
+
+    it('says when a schema has more objects than it lists', async () => {
+        const adapter = adapters.get('reader:') as MssqlAdapter;
+        const list = async (filter: string) => {
+            const level = (await adapter.describe('dbo', filter)) as { objects: unknown[]; truncated: boolean };
+            return [level.objects.length, level.truncated];
+        };
+        await admin.request().batch(`DECLARE @i int = 1, @view nvarchar(200);
+            WHILE @i <= 2000 BEGIN
+                SET @view = CONCAT('CREATE VIEW dbo.crowd', @i, ' AS SELECT 1 AS a');
+                EXEC (@view);
+                SET @i += 1;
+            END`);
+        assert.deepEqual(await list('crowd*'), [2000, false]);
+        await admin.request().batch('CREATE VIEW dbo.crowd2001 AS SELECT 1 AS a');
+        assert.deepEqual(await list('crowd*'), [2000, true]);
+        assert.deepEqual(await list('crowd200?'), [2, false]);
     });
 });

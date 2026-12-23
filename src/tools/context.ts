@@ -1,6 +1,5 @@
 import type { Config } from '../config/env.ts';
 import type { SourceConfig } from '../config/sources.ts';
-import { PeriscopeError } from '../core/errors.ts';
 import type { Loggers } from '../core/logger.ts';
 import type { Signer } from '../core/signing.ts';
 import type { Caller, ResultService } from '../results/service.ts';
@@ -27,15 +26,6 @@ export const LOCAL_CALLER: Caller = { oid: 'local', name: 'local user', roles: n
  */
 export const mayUse = (caller: Caller, source: SourceConfig): boolean =>
     source.roles.length === 0 || caller.roles.has('*') || source.roles.some((role) => caller.roles.has(role));
-
-/** The source of that name, if the caller may use it. One it may not use is as unknown to it as one that is not there. */
-export const requireSource = (context: ToolContext, caller: Caller, name: string): SourceConfig => {
-    const source = context.registry.configs().find((c) => c.name === name);
-    if (!source || !mayUse(caller, source)) {
-        throw new PeriscopeError('unknown_source', `Unknown source '${name}'; call list_sources`);
-    }
-    return source;
-};
 
 /** Signed, expiring base URL for one result: `<public>/r/<token>`. */
 export const downloadBase = (

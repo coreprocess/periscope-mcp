@@ -7,7 +7,7 @@ import { WireGuardError } from '../../src/core/errors.ts';
 import { nullLoggers } from '../../src/core/logger.ts';
 import { CosmosAdapter } from '../../src/sources/cosmos/adapter.ts';
 import { guardedCosmosHttpClient } from '../../src/sources/cosmos/guard.ts';
-import { createResultHarness, type ResultHarness } from '../helpers/results.ts';
+import { createResultHarness, noLimit, type ResultHarness } from '../helpers/results.ts';
 
 const KEY = 'C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU9DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw==';
 
@@ -154,9 +154,9 @@ describe('cosmos source', () => {
     });
 
     it('describes databases, containers and sampled schemas', async () => {
-        const databases = (await adapter.describe(undefined, undefined)) as { databases: { id: string }[] };
+        const databases = (await adapter.describe(undefined, undefined, noLimit)) as { databases: { id: string }[] };
         assert.ok(databases.databases.some((d) => d.id === 'main'));
-        const container = (await adapter.describe('main/claims', undefined)) as {
+        const container = (await adapter.describe('main/claims', undefined, noLimit)) as {
             partitionKey: { paths: string[] };
             inferredSchema: { name: string }[];
         };

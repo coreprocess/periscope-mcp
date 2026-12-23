@@ -7,6 +7,7 @@ import { QueryRejectedError } from '../../src/core/errors.ts';
 import { nullLoggers } from '../../src/core/logger.ts';
 import type { ExecutionContext } from '../../src/sources/adapter.ts';
 import { MysqlAdapter } from '../../src/sources/mysql/adapter.ts';
+import { abortAtManyMoments } from '../helpers/cancel.ts';
 import { createResultHarness, type ResultHarness } from '../helpers/results.ts';
 
 interface Server {
@@ -470,7 +471,7 @@ for (const server of SERVERS) {
 
         it('ends a statement at the server when its query is cancelled', async () => {
             const adapter = adapters.get('reader:') as MysqlAdapter;
-            // nothing is sent before the sum is done, so only KILL QUERY reaches the statement
+            // nothing is sent before the sum is done, so only KILL reaches the statement
             const prepared = await adapter.validate(SLOW, [], {});
             const resultId = await harness.service.start(adapter, prepared, { oid: 'test', roles: new Set() });
             for (let i = 0; i < 50 && (await running('reader')) === 0; i++) {
@@ -480,6 +481,33 @@ for (const server of SERVERS) {
             await harness.service.cancel(resultId);
             assert.equal(await settle(harness, resultId), 'cancelled');
             for (let i = 0; i < 50 && (await running('reader')) > 0; i++) {
+                await new Promise((resolve) => setTimeout(resolve, 100));
+            }
+            assert.equal(await running('reader'), 0);
+        });
+
+        it('ends a statement at the server whenever its query is aborted', async () => {
+            const adapter = adapters.get('reader:') as MysqlAdapter;
+            const runs = await abortAtManyMoments(adapter, await adapter.validate(SLOW, [], {}), {
+                runs: 60,
+                overMs: 30,
+            });
+            assert.deepEqual(
+                runs.filter((run) => run.endedAfter > 2_000),
+                []
+            );
+            for (let i = 0; i < 20 && (await running('reader')) > 0; i++) {
+                await new Promise((resolve) => setTimeout(resolve, 100));
+            }
+            assert.equal(await running('reader'), 0);
+        });
+
+        it('ends a statement at the server when its rows are not read to the end', async () => {
+            const adapter = adapters.get('reader:') as MysqlAdapter;
+            const prepared = await adapter.validate('SELECT a.id, b.name FROM orders a CROSS JOIN orders b', [], {});
+            const stream = await adapter.execute(prepared, contextFor(new AbortController().signal));
+            for await (const _ of stream.batches) break;
+            for (let i = 0; i < 20 && (await running('reader')) > 0; i++) {
                 await new Promise((resolve) => setTimeout(resolve, 100));
             }
             assert.equal(await running('reader'), 0);
@@ -512,6 +540,18 @@ for (const server of SERVERS) {
             }
             const after = await harness.run(adapter, 'SELECT COUNT(*) AS n FROM orders');
             assert.deepEqual(await rowsOf(after), [{ n: 10_001 }]);
+        });
+
+        it('names the server among the hints, and the same query language before and after it is connected', () => {
+            const adapter = adapters.get('reader:') as MysqlAdapter;
+            const info = adapter.info();
+            assert.equal(new MysqlAdapter(adapter.config).info().queryLanguage, info.queryLanguage);
+            const [, product, version] = /^(\w+):([\d.]+)$/.exec(server.image) ?? [];
+            const name = product === 'mariadb' ? 'MariaDB' : 'MySQL';
+            assert.ok(
+                info.dialectHints.some((hint) => hint.startsWith(`Server: ${name} ${version}`)),
+                info.dialectHints[0]
+            );
         });
 
         it('describes schemas, objects and columns', async () => {
@@ -555,6 +595,25 @@ for (const server of SERVERS) {
             const view = (await adapter.describe('app.v_plain', undefined)) as { viewDefinition: string };
             assert.match(view.viewDefinition, /`orders`/);
             await assert.rejects(adapter.describe("app.x' OR '1'='1", undefined), /not found/);
+        });
+
+        it('says when a schema has more objects than it lists', async () => {
+            const adapter = adapters.get('reader:') as MysqlAdapter;
+            const list = async (filter: string | undefined) => {
+                const level = (await adapter.describe('crowded', filter)) as {
+                    objects: unknown[];
+                    truncated: boolean;
+                };
+                return [level.objects.length, level.truncated];
+            };
+            await query(admin, 'CREATE DATABASE crowded');
+            await query(admin, "GRANT SELECT ON crowded.* TO 'reader'@'%'");
+            for (let i = 1; i <= 2000; i++) await query(admin, `CREATE VIEW crowded.v${i} AS SELECT 1 AS a`);
+            assert.deepEqual(await list(undefined), [2000, false]);
+            await query(admin, 'CREATE VIEW crowded.v2001 AS SELECT 1 AS a');
+            assert.deepEqual(await list(undefined), [2000, true]);
+            assert.deepEqual(await list('v200?'), [2, false]);
+            await query(admin, 'DROP DATABASE crowded');
         });
 
         it('encrypts when asked to, verifies when asked to, and never falls back', async () => {

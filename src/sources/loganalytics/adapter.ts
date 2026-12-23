@@ -14,7 +14,7 @@ import type {
     SourceInfo,
     TabularStream,
 } from '../adapter.ts';
-import { parseOptions, remaining } from '../common.ts';
+import { DESCRIBE_TIMEOUT_MS, parseOptions, remaining } from '../common.ts';
 import { createSourceHttp, type SourceHttp } from '../http.ts';
 import { checkOwnResourceOnly } from './guard.ts';
 
@@ -273,8 +273,11 @@ export class LogAnalyticsAdapter implements SourceAdapter {
         return { format: 'parquet', columns: mapped.map((m) => m.column), batches: batches() } satisfies TabularStream;
     }
 
-    async describe(path: string | undefined, filter: string | undefined): Promise<unknown> {
-        const signal = AbortSignal.timeout(120_000);
+    async describe(
+        path: string | undefined,
+        filter: string | undefined,
+        signal: AbortSignal
+    ): Promise<Record<string, unknown>> {
         const timespan = toInterval(resolveTimespan(this.config.defaultTimespan));
         const matches = compileFilter(filter);
         if (!path) {
@@ -282,7 +285,7 @@ export class LogAnalyticsAdapter implements SourceAdapter {
                 'union withsource=_Table * | summarize rows = count() by _Table | order by _Table asc',
                 timespan,
                 signal,
-                120_000
+                DESCRIBE_TIMEOUT_MS
             );
             return {
                 level: 'tables',
@@ -294,7 +297,7 @@ export class LogAnalyticsAdapter implements SourceAdapter {
         }
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(path))
             throw new PeriscopeError('invalid_argument', `Invalid table name '${path}'`);
-        const schema = await this.#query(`${path} | getschema`, timespan, signal, 120_000);
+        const schema = await this.#query(`${path} | getschema`, timespan, signal, DESCRIBE_TIMEOUT_MS);
         const index = (name: string): number => schema.columns.findIndex((c) => c.name === name);
         const nameAt = index('ColumnName');
         const typeAt = index('ColumnType');

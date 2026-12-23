@@ -16,7 +16,7 @@ import type {
     SourceAdapter,
     SourceInfo,
 } from '../adapter.ts';
-import { parseOptions, remaining } from '../common.ts';
+import { parseOptions, remaining, upTo } from '../common.ts';
 import { KimClient } from './client.ts';
 import { memberDocuments, type NodeEnvelope } from './documents.ts';
 import { analyzeKimQuery } from './guard.ts';
@@ -24,6 +24,7 @@ import { type KimPlan, literalOf, nodePage, planKimQuery, recordPage } from './q
 
 const WINDOW_MAX = 500;
 const DESCRIBE_LIMIT = 500;
+const INIT_TIMEOUT_MS = 30_000;
 
 const optionsSchema = z.object({ snapshotId: z.string().min(1).optional() }).strict();
 
@@ -77,7 +78,7 @@ export class KimAdapter implements SourceAdapter {
 
     async init(_log: Logger): Promise<void> {
         // Exchanges the key and proves the stage is reachable for this account.
-        await this.#collections(null);
+        await this.#collections(null, AbortSignal.timeout(INIT_TIMEOUT_MS));
     }
 
     info(): SourceInfo {
@@ -220,28 +221,29 @@ export class KimAdapter implements SourceAdapter {
         } satisfies DocumentStream;
     }
 
-    async #collections(parent: string | null): Promise<Collection[]> {
+    async #collections(parent: string | null, signal: AbortSignal): Promise<Collection[]> {
         const entries: Collection[] = [];
         let after: string | undefined;
         do {
             const page = await this.#client.rpc<{ entries: Collection[]; next?: string }>(
                 '/rpc/collection/listCollections',
-                { stage: this.config.stage, parent, ...(after ? { after } : {}) }
+                { stage: this.config.stage, parent, ...(after ? { after } : {}) },
+                signal
             );
             entries.push(...page.entries);
             after = page.next;
-        } while (after && entries.length < DESCRIBE_LIMIT);
+        } while (after);
         return entries;
     }
 
     /** Resolves a dotted collection alias (`claims.hail`) or an id to the collection. */
-    async #resolveCollection(spec: string): Promise<Collection> {
+    async #resolveCollection(spec: string, signal: AbortSignal): Promise<Collection> {
         let parent: string | null = null;
         let found: Collection | undefined;
-        const byId = (await this.#collections(null)).find((c) => c.id === spec);
+        const byId = (await this.#collections(null, signal)).find((c) => c.id === spec);
         if (byId) return byId;
         for (const label of spec.split('.')) {
-            const children: Collection[] = await this.#collections(parent);
+            const children: Collection[] = await this.#collections(parent, signal);
             found = children.find((c) => c.name === label || c.id === label);
             if (!found) throw new PeriscopeError('not_found', `Collection '${spec}' not found`);
             parent = found.id;
@@ -261,21 +263,33 @@ export class KimAdapter implements SourceAdapter {
         return title;
     }
 
-    async describe(path: string | undefined, filter: string | undefined): Promise<unknown> {
+    async describe(
+        path: string | undefined,
+        filter: string | undefined,
+        signal: AbortSignal
+    ): Promise<Record<string, unknown>> {
         const matches = compileFilter(filter);
         const [collectionSpec, typeSpec] = (path ?? '').split('/').filter(Boolean);
         if (!collectionSpec) {
-            const collections = (await this.#collections(null)).filter((c) => matches(c.name ?? c.id));
-            return { level: 'collections', stage: this.config.stage, collections };
+            const all = await this.#collections(null, signal);
+            const { listed, truncated } = upTo(
+                DESCRIBE_LIMIT,
+                all.filter((c) => matches(c.name ?? c.id))
+            );
+            return { level: 'collections', stage: this.config.stage, collections: listed, truncated };
         }
-        const collection = await this.#resolveCollection(collectionSpec);
+        const collection = await this.#resolveCollection(collectionSpec, signal);
         const collectionUrl = `${this.config.url}/${this.config.stage}/${collection.id}`;
-        const census = await this.#client.rpc<LiveAnswer>('/rpc/live/query', {
-            stage: this.config.stage,
-            queries: {
-                q: `from ${collectionUrl} summarize n = count() by app = $::descriptor order by n desc first ${WINDOW_MAX}`,
+        const census = await this.#client.rpc<LiveAnswer>(
+            '/rpc/live/query',
+            {
+                stage: this.config.stage,
+                queries: {
+                    q: `from ${collectionUrl} summarize n = count() by app = $::descriptor order by n desc first ${WINDOW_MAX}`,
+                },
             },
-        });
+            signal
+        );
         const types = await Promise.all(
             ranked(census.queries.q?.records?.hydrate ?? {}).map(async (row) => {
                 const record = row as { app?: { type?: string }; n?: number };
@@ -284,11 +298,17 @@ export class KimAdapter implements SourceAdapter {
             })
         );
         if (!typeSpec) {
+            const { listed, truncated } = upTo(
+                DESCRIBE_LIMIT,
+                (await this.#collections(collection.id, signal)).filter((c) => matches(c.name ?? c.id))
+            );
             return {
                 level: 'collection',
                 collection: { ...collection, url: collectionUrl },
-                collections: (await this.#collections(collection.id)).filter((c) => matches(c.name ?? c.id)),
+                collections: listed,
                 types: types.filter((t) => matches(t.type ?? '')),
+                // the census ends at a full window without saying whether there are more types
+                truncated: truncated || types.length >= WINDOW_MAX,
             };
         }
         const type = types.find((t) => t.type === typeSpec || t.typeUrl?.includes(`/${typeSpec}@`));

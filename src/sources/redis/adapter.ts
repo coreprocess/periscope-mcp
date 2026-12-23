@@ -5,6 +5,7 @@ import type { Logger } from 'pino';
 import { z } from 'zod';
 import type { RedisSourceConfig } from '../../config/sources.ts';
 import { PeriscopeError } from '../../core/errors.ts';
+import { compileFilter } from '../../core/glob.ts';
 import type {
     DocumentStream,
     ExecutionContext,
@@ -19,7 +20,10 @@ import { installRedisWireGuard, type ParsedCommand, parseReadOnlyCommand } from 
 const SCAN_COUNT = 1000;
 const CHUNK = 1000;
 const DEDUPE_LIMIT = 5_000_000;
+/** How many keys describing a level looks at, and how many prefixes and keys of its own it lists. */
 const DESCRIBE_SAMPLE = 10_000;
+const DESCRIBE_PREFIXES = 200;
+const DESCRIBE_KEYS = 50;
 const KEEPALIVE_MS = 60_000;
 
 const optionsSchema = z.object({ values: z.boolean().optional() }).strict();
@@ -432,18 +436,27 @@ export class RedisAdapter implements SourceAdapter {
         return { format: 'ndjson', batches: batches() } satisfies DocumentStream;
     }
 
-    async describe(path: string | undefined, _filter: string | undefined): Promise<unknown> {
-        const nodes = await this.#nodes();
+    async describe(
+        path: string | undefined,
+        filter: string | undefined,
+        signal: AbortSignal
+    ): Promise<Record<string, unknown>> {
+        const router = boundTo(signal, this.#router());
+        const nodes = (await this.#nodes()).map((node) => boundTo(signal, node));
         const first = nodes[0];
         if (!first) throw new PeriscopeError('internal', 'No Redis node available');
         if (path && !path.endsWith(':') && !path.endsWith('*')) {
-            const exists = Number(normalizeReply(await this.#router().sendCommand(['EXISTS', path])));
-            if (exists) return this.#describeKey(this.#router(), path);
+            const exists = Number(normalizeReply(await router.sendCommand(['EXISTS', path])));
+            if (exists) return this.#describeKey(router, path);
         }
+        const matches = compileFilter(filter);
         const prefix = path ? path.replace(/\*$/, '') : '';
-        const counts = new Map<string, { keys: number; types: Set<string> }>();
-        const samples: string[] = [];
+        const groups = new Map<string, { keys: number; types: Set<string> }>();
+        const keys: string[] = [];
         let scanned = 0;
+        let complete = true;
+        const typeOf = async (node: NodeClient, key: string) =>
+            String(normalizeReply(await node.sendCommand(['TYPE', key])));
         for (const node of nodes) {
             let cursor = '0';
             do {
@@ -453,18 +466,22 @@ export class RedisAdapter implements SourceAdapter {
                 cursor = String(reply[0]);
                 for (const key of reply[1] ?? []) {
                     scanned++;
-                    const rest = key.slice(prefix.length);
-                    const colon = rest.indexOf(':');
-                    const group = colon === -1 ? '' : `${prefix}${rest.slice(0, colon + 1)}`;
-                    const entry = counts.get(group) ?? { keys: 0, types: new Set<string>() };
+                    const [name = '', ...below] = key.slice(prefix.length).split(':');
+                    if (!matches(name)) continue;
+                    if (below.length === 0) {
+                        keys.push(key);
+                        continue;
+                    }
+                    const group = `${prefix}${name}:`;
+                    const entry = groups.get(group) ?? { keys: 0, types: new Set<string>() };
                     entry.keys++;
-                    if (entry.types.size < 4 && entry.keys <= 20)
-                        entry.types.add(String(normalizeReply(await node.sendCommand(['TYPE', key]))));
-                    counts.set(group, entry);
-                    if (group === '' && samples.length < 50) samples.push(key);
+                    if (entry.types.size < 4 && entry.keys <= 20) entry.types.add(await typeOf(node, key));
+                    groups.set(group, entry);
                 }
             } while (cursor !== '0' && scanned < DESCRIBE_SAMPLE);
+            if (cursor !== '0') complete = false;
         }
+        const prefixes = [...groups].sort(([, a], [, b]) => b.keys - a.keys);
         let server: Record<string, unknown> = {};
         if (!path) {
             const info = parseInfo(String(normalizeReply(await first.sendCommand(['INFO']))));
@@ -480,17 +497,16 @@ export class RedisAdapter implements SourceAdapter {
             level: path ? 'prefix' : 'server',
             ...(path ? { prefix } : { server }),
             sampledKeys: scanned,
-            complete: scanned < DESCRIBE_SAMPLE,
-            prefixes: [...counts.entries()]
-                .filter(([group]) => group !== '')
-                .sort((a, b) => b[1].keys - a[1].keys)
-                .slice(0, 200)
+            complete,
+            prefixes: prefixes
+                .slice(0, DESCRIBE_PREFIXES)
                 .map(([group, entry]) => ({ prefix: group, keys: entry.keys, types: [...entry.types] })),
-            keys: samples,
+            keys: keys.slice(0, DESCRIBE_KEYS),
+            truncated: prefixes.length > DESCRIBE_PREFIXES || keys.length > DESCRIBE_KEYS,
         };
     }
 
-    async #describeKey(client: NodeClient, key: string): Promise<unknown> {
+    async #describeKey(client: NodeClient, key: string): Promise<Record<string, unknown>> {
         const type = String(normalizeReply(await client.sendCommand(['TYPE', key])));
         const ttl = Number(normalizeReply(await client.sendCommand(['PTTL', key])));
         const sizeCommand: Record<string, string> = {

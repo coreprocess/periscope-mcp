@@ -7,7 +7,7 @@ import { QueryRejectedError } from '../../src/core/errors.ts';
 import { nullLoggers } from '../../src/core/logger.ts';
 import { RedisAdapter } from '../../src/sources/redis/adapter.ts';
 import { tokenize } from '../../src/sources/redis/guard.ts';
-import { createResultHarness, type ResultHarness } from '../helpers/results.ts';
+import { createResultHarness, noLimit, type ResultHarness } from '../helpers/results.ts';
 
 const ATTACKS = [
     'SET a 1',
@@ -91,6 +91,10 @@ describe('redis source', () => {
         await seed.sendCommand(['JSON.SET', 'doc:1', '$', '{"a":1,"b":[1,2]}']);
         await seed.set('bin:1', Buffer.from([0xff, 0x00, 0xfe]));
         await seed.expire('str:0', 3600);
+        await seed.sendCommand(['SELECT', '1']);
+        await seed.mSet(Array.from({ length: 12_000 }, (_, i): [string, string] => [`bulk:${i}`, 'x']));
+        await seed.mSet(Array.from({ length: 201 }, (_, i): [string, string] => [`many:${i}:x`, 'x']));
+        await seed.mSet(Array.from({ length: 51 }, (_, i): [string, string] => [`many:key-${i}`, 'x']));
         await seed.sendCommand(['SAVE']);
         await seed.close();
 
@@ -208,12 +212,42 @@ describe('redis source', () => {
     });
 
     it('describes prefixes and keys', async () => {
-        const server = (await adapter.describe(undefined, undefined)) as {
+        const server = (await adapter.describe(undefined, undefined, noLimit)) as {
             prefixes: { prefix: string; keys: number }[];
         };
         assert.equal(server.prefixes.find((p) => p.prefix === 'str:')?.keys, 300);
-        const key = (await adapter.describe('events', undefined)) as { type: string; size: number };
+        const key = (await adapter.describe('events', undefined, noLimit)) as { type: string; size: number };
         assert.equal(key.type, 'stream');
         assert.equal(key.size, 2);
+    });
+
+    it('lists the prefixes and keys a filter names, and says what it did not look at or left out', async () => {
+        const crowded = new RedisAdapter({ ...adapter.config, database: 1 });
+        await crowded.init(nullLoggers().log);
+        const list = async (path: string | undefined, filter: string | undefined) => {
+            const level = (await crowded.describe(path, filter, noLimit)) as {
+                prefixes: { prefix: string }[];
+                keys: string[];
+                complete: boolean;
+                truncated: boolean;
+            };
+            const { complete, truncated } = level;
+            return { prefixes: level.prefixes.map((p) => p.prefix), keys: level.keys, complete, truncated };
+        };
+        try {
+            const top = await list(undefined, 'bulk');
+            assert.deepEqual(top, { prefixes: ['bulk:'], keys: [], complete: false, truncated: false });
+
+            const all = await list('many:', undefined);
+            assert.deepEqual([all.prefixes.length, all.keys.length], [200, 50]);
+            assert.deepEqual([all.complete, all.truncated], [true, true]);
+
+            const one = await list('many:', '17');
+            assert.deepEqual(one, { prefixes: ['many:17:'], keys: [], complete: true, truncated: false });
+            const keys = await list('many:', 'KEY-?');
+            assert.deepEqual([keys.prefixes.length, keys.keys.length, keys.truncated], [0, 10, false]);
+        } finally {
+            await crowded.close();
+        }
     });
 });

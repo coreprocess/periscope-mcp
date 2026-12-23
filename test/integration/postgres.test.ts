@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import pg from 'pg';
 import { GenericContainer, type StartedTestContainer, Wait } from 'testcontainers';
 import type { PostgresSourceConfig } from '../../src/config/sources.ts';
 import { QueryRejectedError } from '../../src/core/errors.ts';
 import { nullLoggers } from '../../src/core/logger.ts';
+import type { ExecutionContext } from '../../src/sources/adapter.ts';
 import { PostgresAdapter } from '../../src/sources/postgres/adapter.ts';
 import { isClosedRelation } from '../../src/sources/postgres/guard.ts';
+import { abortAtManyMoments } from '../helpers/cancel.ts';
 import { createResultHarness, type ResultHarness } from '../helpers/results.ts';
 
 const SETUP = `
@@ -448,10 +451,77 @@ describe('postgres source', () => {
         }
     });
 
+    it('opens and cancels as many queries at once as it has connections for them', async () => {
+        const prepared = await adapter.validate('SELECT * FROM orders', [], {});
+        const controller = new AbortController();
+        const context: ExecutionContext = {
+            signal: controller.signal,
+            deadline: Date.now() + 60_000,
+            log: nullLoggers().log,
+            addCost: () => undefined,
+            fileReference: () => '',
+        };
+        // none gives its connection back before it is read, and each has to look up its column types to open
+        const streams = await Promise.all(Array.from({ length: 10 }, () => adapter.execute(prepared, context)));
+        await Promise.all(
+            streams.map(async (stream) => {
+                let rows = 0;
+                for await (const batch of stream.batches) rows += batch.length;
+                assert.equal(rows, 30_000);
+            })
+        );
+
+        const slow = await adapter.validate('SELECT count(*) FROM orders a CROSS JOIN orders b', [], {});
+        const running = async (): Promise<number> =>
+            (
+                await admin.query(
+                    "SELECT count(*)::int AS n FROM pg_stat_activity WHERE usename = 'app' AND state = 'active' AND backend_type = 'client backend' AND query LIKE '%CROSS JOIN%'"
+                )
+            ).rows[0].n;
+        const until = async (count: number): Promise<void> => {
+            for (let i = 0; i < 40 && (await running()) !== count; i++) await sleep(100);
+            assert.equal(await running(), count);
+        };
+        const opening = Promise.allSettled(Array.from({ length: 10 }, () => adapter.execute(slow, context)));
+        await until(10);
+        controller.abort(new Error('aborted'));
+        await until(0);
+        assert.ok((await opening).every((outcome) => outcome.status === 'rejected'));
+    });
+
+    it('ends a query at the server whenever it is aborted', async () => {
+        const slow = await adapter.validate('SELECT count(*) FROM orders a CROSS JOIN orders b', [], {});
+        const runs = await abortAtManyMoments(adapter, slow, { runs: 60, overMs: 6 });
+        assert.deepEqual(
+            runs.filter((run) => run.endedAfter > 2_000),
+            []
+        );
+        const active = await admin.query(
+            "SELECT count(*)::int AS n FROM pg_stat_activity WHERE usename = 'app' AND state = 'active' AND query LIKE '%CROSS JOIN%'"
+        );
+        assert.equal(active.rows[0].n, 0);
+    });
+
     it('describes schemas, relations and columns', async () => {
         const schemas = (await adapter.describe(undefined, undefined)) as { schemas: { schema: string }[] };
         assert.ok(schemas.schemas.some((s) => s.schema === 'public'));
         const relation = (await adapter.describe('public.orders', undefined)) as { columns: { name: string }[] };
         assert.ok(relation.columns.some((c) => c.name === 'embedding'));
+    });
+
+    it('says when a schema has more relations than it lists', async () => {
+        const list = async (filter: string | undefined) => {
+            const level = (await adapter.describe('crowded', filter)) as { relations: unknown[]; truncated: boolean };
+            return [level.relations.length, level.truncated];
+        };
+        await admin.query(`CREATE SCHEMA crowded;
+            DO $$ BEGIN
+                FOR i IN 1..2000 LOOP EXECUTE format('CREATE VIEW crowded.v%s AS SELECT 1 AS a', i); END LOOP;
+            END $$`);
+        assert.deepEqual(await list(undefined), [2000, false]);
+        await admin.query('CREATE VIEW crowded.v2001 AS SELECT 1 AS a');
+        assert.deepEqual(await list(undefined), [2000, true]);
+        assert.deepEqual(await list('v200?'), [2, false]);
+        await admin.query('DROP SCHEMA crowded CASCADE');
     });
 });

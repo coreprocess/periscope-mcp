@@ -10,6 +10,9 @@ import type { SourceAdapter } from '../../src/sources/adapter.ts';
 
 export const testCaller: Caller = { oid: 'test-user', name: 'Test User', roles: new Set(['Periscope.Reader']) };
 
+/** For describing a source without a time limit. */
+export const noLimit = new AbortController().signal;
+
 export interface ResultHarness {
     service: ResultService;
     signer: Signer;

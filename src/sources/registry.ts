@@ -46,22 +46,22 @@ export const createAdapter = (config: SourceConfig): SourceAdapter => {
 
 interface Entry {
     adapter: SourceAdapter;
-    ready: Promise<void> | undefined;
-    settled: boolean;
-    error: string | undefined;
+    /** The initialization that runs or ran last, shared by everyone who waits for the source. */
+    ready?: Promise<void>;
+    /** Set once that initialization has failed: when the next use of the source may start another one. */
+    retryAt?: number;
 }
 
 const RETRY_MS = 60_000;
 
 /**
  * Holds all configured sources. A source that fails to initialize (unreachable, bad
- * credentials) does not stop the server: it is reported as unavailable and retried
- * on next use or status report, at most once per RETRY_MS.
+ * credentials) does not stop the server: using it fails with the reason, and the first
+ * use after RETRY_MS initializes it again.
  */
 export class SourceRegistry {
     readonly #entries = new Map<string, Entry>();
     readonly #log: Logger;
-    #retryAt = new Map<string, number>();
 
     constructor(
         configs: SourceConfig[],
@@ -69,14 +69,7 @@ export class SourceRegistry {
         factory: (config: SourceConfig) => SourceAdapter = createAdapter
     ) {
         this.#log = log;
-        for (const config of configs) {
-            this.#entries.set(config.name, {
-                adapter: factory(config),
-                ready: undefined,
-                settled: false,
-                error: undefined,
-            });
-        }
+        for (const config of configs) this.#entries.set(config.name, { adapter: factory(config) });
     }
 
     names(): string[] {
@@ -87,50 +80,22 @@ export class SourceRegistry {
         return [...this.#entries.values()].map((e) => e.adapter.config);
     }
 
-    #start(name: string, entry: Entry): Promise<void> {
-        entry.settled = false;
-        entry.ready = entry.adapter.init(this.#log.child({ source: name })).then(
-            () => {
-                entry.error = undefined;
-                entry.settled = true;
-            },
-            (error: unknown) => {
-                entry.error = summaryOf(error);
-                entry.settled = true;
-                this.#retryAt.set(name, Date.now() + RETRY_MS);
-                this.#log.error({ source: name, error: errorMessage(error) }, 'source initialization failed');
-                throw error;
-            }
-        );
-        entry.ready.catch(() => undefined);
+    /** Ends when the source is initialized; starts that if it was not tried yet or its retry time has come. */
+    #ready(entry: Entry): Promise<void> {
+        if (entry.ready && (entry.retryAt === undefined || Date.now() < entry.retryAt)) return entry.ready;
+        const source = entry.adapter.config.name;
+        entry.retryAt = undefined;
+        entry.ready = entry.adapter.init(this.#log.child({ source })).catch((error: unknown) => {
+            entry.retryAt = Date.now() + RETRY_MS;
+            this.#log.error({ source, error: errorMessage(error) }, 'source initialization failed');
+            throw error;
+        });
         return entry.ready;
-    }
-
-    #due(name: string, entry: Entry): boolean {
-        return !entry.ready || (entry.error !== undefined && Date.now() >= (this.#retryAt.get(name) ?? 0));
-    }
-
-    /** Retries failed sources whose retry time has come, so a status report is current. */
-    retryDue(): void {
-        for (const [name, entry] of this.#entries) if (this.#due(name, entry)) this.#start(name, entry);
     }
 
     /** Initializes all sources in parallel; failures are logged, not thrown. */
     async initAll(): Promise<void> {
-        await Promise.allSettled([...this.#entries].map(([name, entry]) => this.#start(name, entry)));
-    }
-
-    status(name: string): { available: boolean; error?: string } {
-        const entry = this.#entries.get(name);
-        if (!entry) return { available: false, error: 'unknown source' };
-        if (!entry.settled) return { available: false, error: 'still connecting' };
-        return entry.error ? { available: false, error: entry.error } : { available: true };
-    }
-
-    /** Waits until every source has finished (or failed) initializing, at most `ms`. */
-    async settle(ms: number): Promise<void> {
-        const pending = [...this.#entries.values()].map((e) => e.ready?.catch(() => undefined));
-        await Promise.race([Promise.all(pending), new Promise((resolve) => setTimeout(resolve, ms).unref())]);
+        await Promise.allSettled([...this.#entries.values()].map((entry) => this.#ready(entry)));
     }
 
     peek(name: string): SourceAdapter | undefined {
@@ -140,10 +105,10 @@ export class SourceRegistry {
     /** Returns an initialized adapter, retrying initialization after a failure. */
     async get(name: string): Promise<SourceAdapter> {
         const entry = this.#entries.get(name);
-        if (!entry) throw new PeriscopeError('unknown_source', `Unknown source '${name}'`);
-        if (this.#due(name, entry)) this.#start(name, entry);
+        // results outlive the configuration, so a download may name a source that is gone
+        if (!entry) throw new PeriscopeError('not_found', `Source '${name}' is not configured`);
         try {
-            await entry.ready;
+            await this.#ready(entry);
         } catch (error) {
             throw new PeriscopeError('source_error', `Source '${name}' is unavailable: ${summaryOf(error)}`);
         }

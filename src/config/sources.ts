@@ -50,8 +50,15 @@ const roles = list.refine(
     'must be app role values, separated by commas'
 );
 
+/** The tools for results. A source is a tool of its own name, so none may be named like one of them. */
+export const RESULT_TOOLS = { get: 'get_result', read: 'read_result', cancel: 'cancel_query' } as const;
+const RESULT_TOOL_NAMES: string[] = Object.values(RESULT_TOOLS);
+
 const common = {
-    NAME: z.string().regex(/^[a-z0-9_-]{1,64}$/, 'must match [a-z0-9_-]{1,64}'),
+    NAME: z
+        .string()
+        .regex(/^[a-z0-9_-]{1,64}$/, 'must match [a-z0-9_-]{1,64}')
+        .refine((name) => !RESULT_TOOL_NAMES.includes(name), 'is the name of a tool for results'),
     DESCRIPTION: z.string().optional(),
     ROLES: roles.optional(),
     MAX_QUERY_DURATION: duration.optional(),

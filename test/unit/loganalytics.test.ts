@@ -6,7 +6,7 @@ import type { LogAnalyticsSourceConfig } from '../../src/config/sources.ts';
 import { QueryRejectedError } from '../../src/core/errors.ts';
 import { nullLoggers } from '../../src/core/logger.ts';
 import { isSplittable, LogAnalyticsAdapter, resolveTimespan } from '../../src/sources/loganalytics/adapter.ts';
-import { createResultHarness, type ResultHarness } from '../helpers/results.ts';
+import { createResultHarness, noLimit, type ResultHarness } from '../helpers/results.ts';
 
 /** Mock of the Log Analytics query API: one row per minute; windows over 6h are "too large". */
 const startMock = (): Promise<{ server: Server; url: string; requests: { query: string; timespan: string }[] }> =>
@@ -198,7 +198,7 @@ describe('log analytics source', () => {
     });
 
     it('describes table schemas', async () => {
-        const table = (await adapter.describe('AppTraces', undefined)) as { columns: { name: string }[] };
+        const table = (await adapter.describe('AppTraces', undefined, noLimit)) as { columns: { name: string }[] };
         assert.deepEqual(
             table.columns.map((c) => c.name),
             ['TimeGenerated', 'Message']

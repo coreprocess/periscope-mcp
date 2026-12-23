@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { buildSourceConfig, type ResourceGraphSourceConfig } from '../../src/config/sources.ts';
 import { PeriscopeError, WireGuardError } from '../../src/core/errors.ts';
 import { nullLoggers } from '../../src/core/logger.ts';
 import { ResourceGraphAdapter, throttleWaitMs } from '../../src/sources/resourcegraph/adapter.ts';
-import { createResultHarness, type ResultHarness } from '../helpers/results.ts';
+import { createResultHarness, noLimit, type ResultHarness } from '../helpers/results.ts';
 
 interface GraphRequest {
     url: string;
@@ -17,15 +18,24 @@ interface GraphRequest {
 
 const RESOURCES = 2500;
 
+/** Answers with status 200 that are no page of rows, by a word in the query that gets one as its second page. */
+const BROKEN_PAGES: Record<string, string> = {
+    cutoff: '{"data": [{"id": "/r/1000"}], "$skipTok',
+    empty: '',
+    nodata: '{"totalRecords": 2500}',
+    tabular: '{"data": {"columns": [], "rows": []}}',
+};
+
 /**
  * Mock of the Resource Graph query API: `resources` has 2500 rows, served in pages of `$top` with a skip token.
  * `throttle` answers the first request with 429, `take 1500` is truncated without a skip token, `wherex` is a
- * parser failure.
+ * parser failure, a word of `BROKEN_PAGES` breaks the second page, and `unanswered` gets no answer; `closed` counts the requests of that kind that were given up.
  */
-const startMock = (): Promise<{ server: Server; url: string; requests: GraphRequest[] }> =>
+const startMock = (): Promise<{ server: Server; url: string; requests: GraphRequest[]; closed: () => number }> =>
     new Promise((resolve) => {
         const requests: GraphRequest[] = [];
         let throttled = false;
+        let closed = 0;
         const server = createServer((req, res) => {
             let body = '';
             req.on('data', (chunk) => (body += chunk));
@@ -39,6 +49,10 @@ const startMock = (): Promise<{ server: Server; url: string; requests: GraphRequ
                     res.statusCode = status;
                     res.end(JSON.stringify(value));
                 };
+                if (request.query.startsWith('unanswered')) {
+                    res.on('close', () => void closed++);
+                    return;
+                }
                 if (request.query.includes('throttle') && !throttled) {
                     throttled = true;
                     res.setHeader('x-ms-user-quota-resets-after', '00:00:00');
@@ -62,6 +76,11 @@ const startMock = (): Promise<{ server: Server; url: string; requests: GraphRequ
                             ],
                         },
                     });
+                    return;
+                }
+                const broken = Object.entries(BROKEN_PAGES).find(([name]) => request.query.includes(name))?.[1];
+                if (broken !== undefined && (request.options.$skipToken || request.query.includes('summarize'))) {
+                    res.end(broken);
                     return;
                 }
                 if (request.query.includes('summarize rows = count() by type')) {
@@ -94,7 +113,12 @@ const startMock = (): Promise<{ server: Server; url: string; requests: GraphRequ
             });
         });
         server.listen(0, '127.0.0.1', () =>
-            resolve({ server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, requests })
+            resolve({
+                server,
+                url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+                requests,
+                closed: () => closed,
+            })
         );
     });
 
@@ -163,6 +187,16 @@ describe('resource graph source', () => {
         assert.equal(manifest.error?.code, 'too_large');
     });
 
+    it('fails when a page cannot be read, instead of taking it for the last one', async () => {
+        for (const word of Object.keys(BROKEN_PAGES)) {
+            const resultId = await harness.run(adapter, `resources | where name == "${word}"`);
+            const { manifest } = await harness.service.snapshot(resultId);
+            assert.equal(manifest.status, 'failed', word);
+            assert.equal(manifest.error?.code, 'source_error', word);
+        }
+        await assert.rejects(adapter.describe('cutoff', undefined, noLimit), { code: 'source_error' });
+    });
+
     it('reports where a query is invalid', async () => {
         const resultId = await harness.run(adapter, 'resources | wherex x');
         const { manifest } = await harness.service.snapshot(resultId);
@@ -175,14 +209,24 @@ describe('resource graph source', () => {
     });
 
     it('lists tables, and the types in a table', async () => {
-        const tables = (await adapter.describe(undefined, 'security*')) as { tables: { table: string }[] };
+        const tables = (await adapter.describe(undefined, 'security*', noLimit)) as { tables: { table: string }[] };
         assert.deepEqual(
             tables.tables.map((t) => t.table),
             ['securityresources']
         );
-        const types = (await adapter.describe('securityresources', '*alerts')) as { types: unknown[] };
+        const types = (await adapter.describe('securityresources', '*alerts', noLimit)) as { types: unknown[] };
         assert.deepEqual(types.types, [{ type: 'microsoft.security/locations/alerts', rows: 3 }]);
-        await assert.rejects(adapter.describe('resources | take 1', undefined), PeriscopeError);
+        await assert.rejects(adapter.describe('resources | take 1', undefined, noLimit), PeriscopeError);
+    });
+
+    it('gives up its request when nobody waits for the description any more', async () => {
+        const controller = new AbortController();
+        const describing = adapter.describe('unanswered', undefined, controller.signal);
+        while (!mock.requests.some((r) => r.query.startsWith('unanswered'))) await sleep(5);
+        controller.abort(new Error('time is up'));
+        await assert.rejects(describing, /time is up/);
+        for (let i = 0; i < 200 && mock.closed() === 0; i++) await sleep(5);
+        assert.equal(mock.closed(), 1);
     });
 
     it('blocks an endpoint with a path before anything is sent', async () => {
@@ -191,7 +235,7 @@ describe('resource graph source', () => {
             tokenProvider: async () => 'test-token',
         });
         await guarded.init(nullLoggers().log);
-        await assert.rejects(guarded.describe('resources', undefined), WireGuardError);
+        await assert.rejects(guarded.describe('resources', undefined, noLimit), WireGuardError);
         assert.equal(mock.requests.length, count);
     });
 

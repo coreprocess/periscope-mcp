@@ -1,3 +1,4 @@
+import type { Readable } from 'node:stream';
 import mysql from 'mysql2';
 import type { Logger } from 'pino';
 import { z } from 'zod';
@@ -12,7 +13,7 @@ import type {
     TabularStream,
 } from '../adapter.ts';
 import { AzureToken, serverIdentityTokens, type TokenRequest } from '../azure-token.ts';
-import { likePattern, parseOptions, remaining, splitPath } from '../common.ts';
+import { likePattern, parseOptions, remaining, SQL_LISTING_LIMIT, splitPath, upTo } from '../common.ts';
 import { openSshTunnel } from '../ssh/tunnel.ts';
 import { loadMysqlInventory, type MysqlInventory, type MysqlServer, type Run, readServer } from './inventory.ts';
 import { bindParameters, checkReadOnlyStatement, literal } from './lexer.ts';
@@ -242,13 +243,13 @@ export class MysqlAdapter implements SourceAdapter {
     info(): SourceInfo {
         const server = this.#server;
         const inventory = this.#inventory;
-        const product = server?.flavor === 'mariadb' ? 'MariaDB' : 'MySQL';
         return {
             name: this.config.name,
             type: 'mysql',
             description: this.config.description,
-            queryLanguage: `${product} SQL (a single SELECT)${server ? `, server ${server.version}` : ''}`,
+            queryLanguage: 'MySQL or MariaDB SQL (a single SELECT)',
             dialectHints: [
+                ...(server ? [`Server: ${server.flavor === 'mariadb' ? 'MariaDB' : 'MySQL'} ${server.version}.`] : []),
                 'Exactly one SELECT or WITH … SELECT; a trailing ";" is removed, no other ";" allowed.',
                 'Parameters as ? with params: [value, …] (text, number, boolean or null).',
                 'Use LIMIT/OFFSET for paging inside SQL; large results are fine, they are exported to files.',
@@ -319,11 +320,14 @@ export class MysqlAdapter implements SourceAdapter {
         };
     }
 
-    /** Asks the server to stop the statement of that connection, over a connection of its own. */
+    /**
+     * Has the server end that connection and its statement, over a connection of its own. KILL QUERY would not do:
+     * the server forgets it when it arrives before the statement has started.
+     */
     async #kill(threadId: number): Promise<void> {
         const connection = await this.#open();
         try {
-            await run(connection)(`KILL QUERY ${threadId}`);
+            await run(connection)(`KILL CONNECTION ${threadId}`);
         } finally {
             this.#close(connection);
         }
@@ -335,19 +339,26 @@ export class MysqlAdapter implements SourceAdapter {
         const release = await this.#slots.acquire(context.signal);
         let connection: mysql.Connection | undefined;
         let running = false;
-        const onAbort = (): void => {
+        let rows: Readable | undefined;
+        const stop = (): void => {
             const threadId = connection?.threadId;
-            // closing the connection does not stop a statement that is still computing; KILL QUERY does
+            // closing the connection does not stop a statement that is still computing or sending; KILL does
             if (running && threadId) {
+                running = false;
                 this.#kill(threadId).catch((error: unknown) => {
                     context.log.warn({ error: sourceError(error).message }, 'mysql statement could not be stopped');
                 });
             }
             if (connection) this.#close(connection);
         };
+        const onAbort = (): void => {
+            stop();
+            // a connection that is closed reports nothing any more, so whoever waits for it is told here
+            rows?.destroy(context.signal.reason);
+        };
         const cleanup = (): void => {
             context.signal.removeEventListener('abort', onAbort);
-            if (connection) this.#close(connection);
+            stop();
             release();
         };
         try {
@@ -356,13 +367,18 @@ export class MysqlAdapter implements SourceAdapter {
             // an abort before this point found no listener
             context.signal.throwIfAborted();
             running = true;
-            const rows = connection.query({ sql: plan.sql, rowsAsArray: true, typeCast: false }).stream({
-                highWaterMark: BATCH_ROWS,
-            });
+            const statement = connection.query({ sql: plan.sql, rowsAsArray: true, typeCast: false });
+            const ended = (): void => {
+                running = false;
+            };
+            // the listener for errors stays: one that arrives after an abort would otherwise end the process
+            statement.on('error', ended).on('end', ended);
+            const reading = statement.stream({ highWaterMark: BATCH_ROWS });
+            rows = reading;
             const fields = await new Promise<MysqlField[]>((resolve, reject) => {
-                rows.once('fields', (found: MysqlField[]) => resolve(found));
-                rows.once('error', reject);
-                rows.once('end', () => {
+                reading.once('fields', (found: MysqlField[]) => resolve(found));
+                reading.once('error', reject);
+                reading.once('end', () => {
                     reject(new PeriscopeError('source_error', 'The statement returned no result set'));
                 });
             });
@@ -372,13 +388,12 @@ export class MysqlAdapter implements SourceAdapter {
             const batches = async function* (): AsyncGenerator<unknown[][]> {
                 try {
                     let batch: unknown[][] = [];
-                    for await (const row of rows as AsyncIterable<(Buffer | null)[]>) {
+                    for await (const row of reading as AsyncIterable<(Buffer | null)[]>) {
                         batch.push(row.map((value, i) => (mapped[i] as MappedColumn).convert(value)));
                         if (batch.length < BATCH_ROWS) continue;
                         yield batch;
                         batch = [];
                     }
-                    running = false;
                     if (batch.length > 0) yield batch;
                 } catch (error) {
                     if (context.signal.aborted) throw context.signal.reason;
@@ -399,7 +414,7 @@ export class MysqlAdapter implements SourceAdapter {
         }
     }
 
-    async describe(path: string | undefined, filter: string | undefined): Promise<unknown> {
+    async describe(path: string | undefined, filter: string | undefined): Promise<Record<string, unknown>> {
         const server = this.#requireServer();
         const parts = splitPath(path);
         const text = (value: string): string => literal(value, server.lexMode);
@@ -423,9 +438,10 @@ export class MysqlAdapter implements SourceAdapter {
                             TABLE_ROWS AS estimated_rows, NULLIF(TABLE_COMMENT, '') AS comment
                      FROM information_schema.TABLES
                      WHERE TABLE_SCHEMA = ${text(schema)} AND TABLE_NAME ${like}
-                     ORDER BY TABLE_NAME LIMIT 2000`
+                     ORDER BY TABLE_NAME LIMIT ${SQL_LISTING_LIMIT + 1}`
                 );
-                return { level: 'objects', schema, objects };
+                const { listed, truncated } = upTo(SQL_LISTING_LIMIT, objects);
+                return { level: 'objects', schema, objects: listed, truncated };
             }
             const [schema, name] = parts.slice(-2) as [string, string];
             const target = `TABLE_SCHEMA = ${text(schema)} AND TABLE_NAME = ${text(name)}`;

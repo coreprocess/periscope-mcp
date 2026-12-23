@@ -12,7 +12,7 @@ import { decodeFileReference } from '../../src/results/files.ts';
 import type { ExecutionContext } from '../../src/sources/adapter.ts';
 import { SftpAdapter } from '../../src/sources/sftp/adapter.ts';
 import { connectSsh } from '../../src/sources/ssh/connection.ts';
-import { createResultHarness, type ResultHarness } from '../helpers/results.ts';
+import { createResultHarness, noLimit, type ResultHarness } from '../helpers/results.ts';
 
 /**
  * The tree the tests read. Its user may write all of it, so only Periscope keeps it as it is. `/outside` is what
@@ -324,7 +324,7 @@ describe('sftp source', () => {
 
     it('describes one level with the number of entries of each directory', async () => {
         const adapter = await started();
-        const top = (await adapter.describe(undefined, undefined)) as {
+        const top = (await adapter.describe(undefined, undefined, noLimit)) as {
             counts: { directories: number; files: number };
             directories: { name: string; entries: number | null }[];
             files: { name: string; kind: string }[];
@@ -347,14 +347,14 @@ describe('sftp source', () => {
             'symlink leak.txt',
             'symlink shortcut.log',
         ]);
-        const level = (await adapter.describe('inbound/partner-a', '*.csv')) as { files: { name: string }[] };
+        const level = (await adapter.describe('inbound/partner-a', '*.csv', noLimit)) as { files: { name: string }[] };
         assert.deepEqual(level.files.map((file) => file.name).sort(), ['orders.csv', 'returns.csv']);
-        const linked = (await adapter.describe('alias', undefined)) as { files: { name: string }[] };
+        const linked = (await adapter.describe('alias', undefined, noLimit)) as { files: { name: string }[] };
         assert.deepEqual(linked.files.map((file) => file.name).sort(), ['big.bin', 'report.log']);
         for (const path of ['escape', 'inbound/up/escape', 'nothing']) {
-            await assert.rejects(adapter.describe(path, undefined), { code: 'not_found' }, path);
+            await assert.rejects(adapter.describe(path, undefined, noLimit), { code: 'not_found' }, path);
         }
-        await assert.rejects(adapter.describe('..', undefined), { code: 'invalid_argument' });
+        await assert.rejects(adapter.describe('..', undefined, noLimit), { code: 'invalid_argument' });
         const info = adapter.info();
         assert.ok(info.readOnlyLayers.some((layer) => /pinned host key/.test(layer)));
     });
@@ -607,7 +607,7 @@ describe('sftp source', () => {
         // and the adapter's own work leaves everything as it was
         const adapter = await started();
         await rowsOf(adapter, '');
-        await adapter.describe(undefined, undefined);
+        await adapter.describe(undefined, undefined, noLimit);
         const file = await adapter.openFile({ container: 'root', name: 'outbound/report.log' });
         for await (const _ of file.stream) {
             // read to the end

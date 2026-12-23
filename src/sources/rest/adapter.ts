@@ -203,9 +203,9 @@ export class RestAdapter implements SourceAdapter, FileProvider {
                 `Allowed requests: ${this.config.allow.join(', ')} (HEAD wherever GET is allowed).`,
                 `Headers you may set: ${[...this.#agentHeaders].join(', ')}. Credentials are added by Periscope.`,
                 this.#script.transform
-                    ? 'A script shapes the responses and pages through them; describe explains this API.'
+                    ? 'A script shapes the responses and pages through them.'
                     : 'JSON responses: an array becomes one document per element, anything else one document. Text becomes { text }; binary content of a GET becomes a file link.',
-                ...(this.config.guide ? ['describe returns the usage guide for this API.'] : []),
+                ...(this.config.guide ? ['guide, next to these hints, says how to use this API.'] : []),
             ],
             options: {},
             params: 'not used; write the request into the query',
@@ -221,7 +221,7 @@ export class RestAdapter implements SourceAdapter, FileProvider {
         };
     }
 
-    async describe(): Promise<unknown> {
+    async describe(): Promise<Record<string, unknown>> {
         return {
             baseUrl: this.config.baseUrl,
             allow: this.config.allow,

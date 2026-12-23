@@ -203,47 +203,36 @@ describe('end to end (http + entra auth, stdio)', () => {
         assert.equal(await status({ ...application, scp: 'Other.Scope' }), 403);
     });
 
-    it('runs the full flow: list, describe, query, get_result, read_result, download', async () => {
+    it('runs the full flow: the source as a tool, describe, query, get_result, read_result, download', async () => {
         const client = await connect(await mint());
         const tools = await client.listTools();
-        assert.deepEqual(tools.tools.map((t) => t.name).sort(), [
-            'cancel_query',
-            'describe',
-            'get_result',
-            'list_sources',
-            'query',
-            'read_result',
-        ]);
+        // the source is a tool of its own name; one the caller may not use is no tool
+        assert.deepEqual(tools.tools.map((t) => t.name).sort(), ['cancel_query', 'get_result', 'read_result', 'shop']);
         assert.ok(tools.tools.every((t) => t.annotations?.readOnlyHint === true));
+        const shop = tools.tools.find((t) => t.name === 'shop');
+        assert.match(shop?.description ?? '', /A postgres source, queried in: PostgreSQL SQL/);
 
-        const sources = text(await client.callTool({ name: 'list_sources', arguments: {} })) as {
-            sources: { name: string }[];
-        };
-        assert.deepEqual(
-            sources.sources.map((s) => s.name),
-            ['shop']
-        );
-
-        const rejected = await client.callTool({
-            name: 'query',
-            arguments: { source: 'shop', query: 'DELETE FROM items' },
-        });
+        const rejected = await client.callTool({ name: 'shop', arguments: { query: 'DELETE FROM items' } });
         assert.equal(rejected.isError, true);
         assert.equal((text(rejected).error as { code: string }).code, 'query_rejected');
 
-        const unknown = await client.callTool({ name: 'query', arguments: { source: 'nope', query: 'SELECT 1' } });
-        assert.equal((text(unknown).error as { code: string }).code, 'unknown_source');
+        // without a path the tool tells how to query the source, and shows its top level
+        const top = text(await client.callTool({ name: 'shop', arguments: {} }));
+        const guide = top.source as { name: string; dialectHints: string[]; limits: { maxResultBytes: number } };
+        assert.equal(guide.name, 'shop');
+        assert.ok(guide.dialectHints.length > 0);
+        assert.ok(guide.limits.maxResultBytes > 0);
+        assert.ok((top.schemas as { schema: string }[]).some((s) => s.schema === 'public'));
 
-        const described = text(
-            await client.callTool({ name: 'describe', arguments: { source: 'shop', path: 'public.items' } })
-        );
+        const described = text(await client.callTool({ name: 'shop', arguments: { path: 'public.items' } }));
         assert.ok((described.columns as { name: string }[]).some((c) => c.name === 'price'));
+        assert.equal(described.source, undefined);
+
+        const both = await client.callTool({ name: 'shop', arguments: { query: 'SELECT 1', path: 'public' } });
+        assert.equal((text(both).error as { code: string }).code, 'invalid_argument');
 
         const started = text(
-            await client.callTool({
-                name: 'query',
-                arguments: { source: 'shop', query: 'SELECT * FROM items ORDER BY id' },
-            })
+            await client.callTool({ name: 'shop', arguments: { query: 'SELECT * FROM items ORDER BY id' } })
         );
         const resultId = started.resultId as string;
         let result = text(await client.callTool({ name: 'get_result', arguments: { resultId, wait: 10 } }));
@@ -304,26 +293,35 @@ describe('end to end (http + entra auth, stdio)', () => {
         const reader = await connect(await mint());
         const finance = await connect(await mint({ oid: 'user-2', roles: ['Periscope.Reader', 'Periscope.Finance'] }));
         const auditor = await connect(await mint({ oid: 'user-3', roles: ['Periscope.Audit', 'Periscope.Reader'] }));
-        const namesOf = async (client: Client): Promise<string[]> =>
-            (
-                text(await client.callTool({ name: 'list_sources', arguments: {} })) as { sources: { name: string }[] }
-            ).sources.map((source) => source.name);
+        const sourcesOf = async (client: Client): Promise<string[]> =>
+            (await client.listTools()).tools
+                .map((tool) => tool.name)
+                .filter((name) => !['get_result', 'read_result', 'cancel_query'].includes(name));
         const codeOf = async (client: Client, name: string, args: Record<string, unknown>): Promise<string> => {
             const result = await client.callTool({ name, arguments: args });
             return result.isError ? (text(result).error as { code: string }).code : 'ok';
         };
-        assert.deepEqual(await namesOf(reader), ['shop']);
-        assert.deepEqual(await namesOf(finance), ['shop', 'ledger']);
-        assert.deepEqual(await namesOf(auditor), ['shop', 'ledger']);
+        /** What a caller is told who calls a tool that is not theirs, without the name they asked for. */
+        const refusalOf = async (client: Client, name: string): Promise<string> => {
+            const outcome = await client.callTool({ name, arguments: {} }).then(
+                (result) => JSON.stringify(result),
+                (error: unknown) => String(error)
+            );
+            return outcome.replaceAll(name, '');
+        };
+        assert.deepEqual(await sourcesOf(reader), ['shop']);
+        assert.deepEqual(await sourcesOf(finance), ['shop', 'ledger']);
+        assert.deepEqual(await sourcesOf(auditor), ['shop', 'ledger']);
 
         // to a caller without the role the source is as unknown as one that does not exist
-        const query = { source: 'ledger', query: 'SELECT id FROM items WHERE id <= 3 ORDER BY id' };
-        assert.equal(await codeOf(reader, 'query', query), 'unknown_source');
-        assert.equal(await codeOf(reader, 'describe', { source: 'ledger' }), 'unknown_source');
-        assert.equal(await codeOf(reader, 'describe', { source: 'nope' }), 'unknown_source');
-        assert.equal(await codeOf(finance, 'describe', { source: 'ledger' }), 'ok');
+        const query = { query: 'SELECT id FROM items WHERE id <= 3 ORDER BY id' };
+        assert.match(await refusalOf(reader, 'ledger'), /not found/i);
+        assert.equal(await refusalOf(reader, 'ledger'), await refusalOf(reader, 'nope'));
+        assert.equal(await codeOf(finance, 'ledger', {}), 'ok');
 
-        const { resultId } = text(await finance.callTool({ name: 'query', arguments: query })) as { resultId: string };
+        const { resultId } = text(await finance.callTool({ name: 'ledger', arguments: query })) as {
+            resultId: string;
+        };
         let result = text(await finance.callTool({ name: 'get_result', arguments: { resultId, wait: 10 } }));
         while (result.status === 'running' || result.status === 'queued') {
             result = text(await finance.callTool({ name: 'get_result', arguments: { resultId, wait: 10 } }));
@@ -348,7 +346,7 @@ describe('end to end (http + entra auth, stdio)', () => {
             'a result of a hidden source must look like one that does not exist'
         );
         // results of a source without roles stay shared among all callers
-        const shared = text(await finance.callTool({ name: 'query', arguments: { ...query, source: 'shop' } }));
+        const shared = text(await finance.callTool({ name: 'shop', arguments: query }));
         assert.equal(await codeOf(reader, 'get_result', { resultId: shared.resultId, wait: 10 }), 'ok');
         await Promise.all([reader.close(), finance.close(), auditor.close()]);
     });
@@ -372,16 +370,11 @@ describe('end to end (http + entra auth, stdio)', () => {
         );
         // a failed assertion must still stop the server process, or the test file never exits
         try {
-            const sources = text(await client.callTool({ name: 'list_sources', arguments: {} })) as {
-                sources: unknown[];
-            };
-            // without sign-in there are no roles to tell callers apart: the local user sees every source
-            assert.equal(sources.sources.length, 2);
+            // without sign-in there are no roles to tell callers apart: the local user has every source as a tool
+            const tools = (await client.listTools()).tools.map((tool) => tool.name);
+            assert.ok(tools.includes('shop') && tools.includes('ledger'), tools.join(', '));
             const started = text(
-                await client.callTool({
-                    name: 'query',
-                    arguments: { source: 'shop', query: 'SELECT id FROM items WHERE id <= 5' },
-                })
+                await client.callTool({ name: 'shop', arguments: { query: 'SELECT id FROM items WHERE id <= 5' } })
             );
             let result = text(
                 await client.callTool({ name: 'get_result', arguments: { resultId: started.resultId, wait: 10 } })

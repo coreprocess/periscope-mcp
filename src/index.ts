@@ -19,7 +19,7 @@ import { createHttpApp, listen } from './server/http.ts';
 import { useThickDriver } from './sources/oracle/driver.ts';
 import { SourceRegistry } from './sources/registry.ts';
 import type { ToolContext } from './tools/context.ts';
-import { createMcpServer } from './tools/tools.ts';
+import { callerOf, createMcpServer } from './tools/tools.ts';
 
 const USAGE = `periscope-mcp ${VERSION} — read-only MCP server for data sources
 
@@ -128,7 +128,7 @@ const main = async (): Promise<void> => {
     );
 
     if (config.transport === 'stdio') {
-        const mcp = createMcpServer(context);
+        const mcp = createMcpServer(context, callerOf(context, undefined));
         await mcp.connect(new StdioServerTransport());
         process.stdin.on('close', () => void shutdown(server, 'stdin closed'));
     }

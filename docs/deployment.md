@@ -125,6 +125,8 @@ claude mcp add --transport http --client-id <client-id> --callback-port 8765 per
 
 **In broker mode** clients register themselves: the claude.ai connector needs only the URL, and Claude Code only `claude mcp add --transport http periscope https://periscope.example.com/mcp`.
 
+**One tool per source.** Every source is a tool of its own, named as the source, so a client that switches tools on and off decides source by source what an agent reaches. A new source is a new tool: clients read the list of tools again when they connect, and where tools are off unless switched on, someone switches the new one on.
+
 **Downloads from cloud sessions.** Connector traffic needs no network allowlist, but `curl` downloads from the cloud sandbox do. Add the Periscope hostname to the cloud environment's allowed domains (custom network access).
 
 ## 5. Sources and credentials
@@ -146,7 +148,7 @@ Read-only does not depend on the credential, but read-only credentials are a fre
 | REST | For an API that accepts Entra tokens, the Periscope identity itself (`AUTH=azure`, `AUTH_SCOPE`): assign it only an app role or application user that reads. Otherwise a read-only API user or token where the API offers one, passed to the script as `VAR_*` secrets. Without a read-only credential, `ALLOW` is what keeps the source read-only: list only requests the API documents as reads. |
 | SFTP | A user of its own that may only list and read under the source's `ROOT`, confined to SFTP and its directory where the server can (OpenSSH: `ForceCommand internal-sftp`, `ChrootDirectory`), with a key instead of a password. The source reaches `HOST`:`PORT` only, and needs the fingerprint of the server's host key (`HOST_KEY`) |
 
-`list_sources` shows each source's credential state (`read-only verified`, `unverified` or `write-capable`).
+A source's tool, called without arguments, shows the source's credential state (`read-only verified`, `unverified` or `write-capable`).
 
 **Recommended for Oracle,** with DBA approval: a `BEFORE DDL` trigger that raises an error when `SYS_CONTEXT('USERENV', 'MODULE') = 'periscope'`. Periscope sets this module name on every connection.
 
@@ -156,4 +158,5 @@ Read-only does not depend on the credential, but read-only credentials are a fre
 - **Retention.** Results expire after `PERISCOPE_RESULTS_RETENTION` (default 24 hours). The storage lifecycle rule deletes them, and their status becomes `expired`.
 - **Access logs.** Download URLs carry a bearer token in the path (`/r/<token>/…`). Do not let an ingress, gateway or proxy log those paths, e.g. `nginx.ingress.kubernetes.io/enable-access-log: "false"` on ingress-nginx; Periscope audits every download itself.
 - **Health.** `GET /healthz`.
+- **Update from a version with `list_sources`, `describe` and `query`.** These tools are gone; each source is a tool of its own (see [the concept](CONCEPT.md), §5). Change prompts, skills and tool settings that name them, and rename a source that is named `get_result`, `read_result` or `cancel_query`.
 - **Limits.** Per source, `MAX_QUERY_DURATION` and `MAX_RESULT_BYTES`; for Cosmos `MAX_RU_PER_SEC`; for Redis `MAX_OPS_PER_SEC`; per user, `PERISCOPE_MAX_CONCURRENT_QUERIES`.

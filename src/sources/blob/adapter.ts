@@ -239,22 +239,29 @@ export class BlobAdapter implements SourceAdapter, FileProvider {
         }
     }
 
-    async describe(path: string | undefined, filter: string | undefined): Promise<unknown> {
+    async describe(
+        path: string | undefined,
+        filter: string | undefined,
+        signal: AbortSignal
+    ): Promise<Record<string, unknown>> {
         const client = this.#clientOrThrow;
         const matches = compileFilter(filter);
         const trimmed = (path ?? '').replace(/^\/+/, '');
         if (!trimmed) {
             const containers: { name: string; lastModified: string | null }[] = [];
-            for await (const container of client.listContainers()) {
-                if (matches(container.name)) {
-                    containers.push({
-                        name: container.name,
-                        lastModified: container.properties.lastModified?.toISOString() ?? null,
-                    });
+            let truncated = false;
+            for await (const container of client.listContainers({ abortSignal: signal })) {
+                if (!matches(container.name)) continue;
+                if (containers.length >= DESCRIBE_LIMIT) {
+                    truncated = true;
+                    break;
                 }
-                if (containers.length >= DESCRIBE_LIMIT) break;
+                containers.push({
+                    name: container.name,
+                    lastModified: container.properties.lastModified?.toISOString() ?? null,
+                });
             }
-            return { level: 'containers', defaultContainer: this.config.container ?? null, containers };
+            return { level: 'containers', defaultContainer: this.config.container ?? null, containers, truncated };
         }
         const slash = trimmed.indexOf('/');
         const containerName = slash === -1 ? trimmed : trimmed.slice(0, slash);
@@ -263,7 +270,7 @@ export class BlobAdapter implements SourceAdapter, FileProvider {
         const prefixes: string[] = [];
         const blobs: { name: string; size: number; contentType: string | null; lastModified: string | null }[] = [];
         let truncated = false;
-        for await (const item of container.listBlobsByHierarchy('/', { prefix })) {
+        for await (const item of container.listBlobsByHierarchy('/', { prefix, abortSignal: signal })) {
             const leaf = item.name.slice(prefix.length).replace(/\/$/, '');
             if (!matches(leaf)) continue;
             if (prefixes.length + blobs.length >= DESCRIBE_LIMIT) {

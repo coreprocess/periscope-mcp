@@ -47,7 +47,7 @@ class FakeAdapter implements SourceAdapter {
     info(): SourceInfo {
         return {} as SourceInfo;
     }
-    async describe(): Promise<unknown> {
+    async describe(): Promise<Record<string, unknown>> {
         return {};
     }
     async validate(query: string): Promise<PreparedQuery> {

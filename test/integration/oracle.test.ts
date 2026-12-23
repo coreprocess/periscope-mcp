@@ -7,6 +7,7 @@ import { QueryRejectedError } from '../../src/core/errors.ts';
 import { nullLoggers } from '../../src/core/logger.ts';
 import { OracleAdapter } from '../../src/sources/oracle/adapter.ts';
 import { useThickDriver } from '../../src/sources/oracle/driver.ts';
+import { abortAtManyMoments } from '../helpers/cancel.ts';
 import { createResultHarness, type ResultHarness } from '../helpers/results.ts';
 
 // PERISCOPE_TEST_ORACLE_DRIVER=thick runs every case through Oracle's client libraries (Instant Client on the
@@ -273,6 +274,20 @@ describe('oracle source', () => {
         assert.ok(Number((await harness.service.readRows(after, 0, 1, undefined)).rows[0]?.[0]) > 0);
     });
 
+    it('ends a query whenever it is aborted', async () => {
+        const adapter = adapters[0] as OracleAdapter;
+        const slow = await adapter.validate(
+            'SELECT COUNT(*) AS n FROM orders a CROSS JOIN orders b CROSS JOIN orders c',
+            undefined,
+            {}
+        );
+        const runs = await abortAtManyMoments(adapter, slow, { runs: 40, overMs: 40 });
+        assert.deepEqual(
+            runs.filter((run) => run.endedAfter > 2_000),
+            []
+        );
+    });
+
     it('exports with exact numbers, dates and LOBs', async () => {
         const adapter = adapters[0] as OracleAdapter;
         const resultId = await harness.run(adapter, 'SELECT * FROM orders ORDER BY id;');
@@ -317,5 +332,22 @@ describe('oracle source', () => {
         assert.ok(owners.owners.some((o) => o.OWNER === 'APP'));
         const table = (await adapter.describe('APP.ORDERS', undefined)) as { columns: { NAME: string }[] };
         assert.ok(table.columns.some((c) => c.NAME === 'TSTZ'));
+    });
+
+    it('says when an owner has more objects than it lists', async () => {
+        const adapter = adapters[0] as OracleAdapter;
+        const list = async (filter: string) => {
+            const level = (await adapter.describe('APP', filter)) as { objects: unknown[]; truncated: boolean };
+            return [level.objects.length, level.truncated];
+        };
+        await admin.execute(`BEGIN
+            FOR i IN 1..2000 LOOP
+                EXECUTE IMMEDIATE 'CREATE VIEW app.crowd' || i || ' AS SELECT 1 AS a FROM dual';
+            END LOOP;
+        END;`);
+        assert.deepEqual(await list('crowd*'), [2000, false]);
+        await admin.execute('CREATE VIEW app.crowd2001 AS SELECT 1 AS a FROM dual');
+        assert.deepEqual(await list('crowd*'), [2000, true]);
+        assert.deepEqual(await list('crowd200?'), [2, false]);
     });
 });

@@ -12,7 +12,7 @@ import type {
     SourceAdapter,
     SourceInfo,
 } from '../adapter.ts';
-import { parseOptions, remaining } from '../common.ts';
+import { DESCRIBE_TIMEOUT_MS, parseOptions, remaining } from '../common.ts';
 import { createSourceHttp, type SourceHttp } from '../http.ts';
 
 /**
@@ -50,11 +50,18 @@ const optionsSchema = z.object({}).strict();
 
 export type TokenProvider = () => Promise<string>;
 
-interface GraphPage {
-    data?: Record<string, unknown>[];
-    resultTruncated?: string;
-    $skipToken?: string;
-    error?: { code?: string; message?: string; details?: GraphErrorDetail[] };
+/** What a page of rows has to look like: a page that is read wrongly would pass for the last one. */
+const pageSchema = z.object({
+    data: z.array(z.record(z.string(), z.unknown())),
+    resultTruncated: z.string().nullish(),
+    $skipToken: z.string().nullish(),
+});
+type GraphPage = z.infer<typeof pageSchema>;
+
+interface GraphError {
+    code?: string;
+    message?: string;
+    details?: GraphErrorDetail[];
 }
 interface GraphErrorDetail {
     code?: string;
@@ -63,6 +70,15 @@ interface GraphErrorDetail {
     characterPositionInLine?: number;
     token?: string;
 }
+
+/** The body of an answer, or undefined if it is no JSON. */
+const parseBody = (text: string): unknown => {
+    try {
+        return JSON.parse(text);
+    } catch {
+        return undefined;
+    }
+};
 
 const sleep = (ms: number, signal: AbortSignal): Promise<void> =>
     new Promise((resolve) => {
@@ -83,7 +99,7 @@ export const throttleWaitMs = (headers: Headers): number => {
 };
 
 /** The useful part of a Resource Graph error: the details, with the position of parser failures. */
-export const errorText = (error: GraphPage['error'], status: number): string => {
+export const errorText = (error: GraphError | undefined, status: number): string => {
     const details = (error?.details ?? []).map((d) =>
         d.token !== undefined ? `${d.code} at ${d.line}:${d.characterPositionInLine} near '${d.token}'` : d.message
     );
@@ -116,7 +132,7 @@ export class ResourceGraphAdapter implements SourceAdapter {
     /** The only network call this source makes: one page of a query, retried while throttled. */
     async #page(
         query: string,
-        skipToken: string | undefined,
+        skipToken: string | null | undefined,
         signal: AbortSignal,
         deadline: number
     ): Promise<GraphPage> {
@@ -125,7 +141,7 @@ export class ResourceGraphAdapter implements SourceAdapter {
             throw new WireGuardError(this.config.name, `POST ${url}`);
         }
         if (!this.#token) throw new PeriscopeError('internal', `Source '${this.config.name}' is not initialized`);
-        const body = JSON.stringify({
+        const request = JSON.stringify({
             query,
             ...(this.config.subscriptions.length > 0 ? { subscriptions: this.config.subscriptions } : {}),
             ...(this.config.managementGroups.length > 0 ? { managementGroups: this.config.managementGroups } : {}),
@@ -135,10 +151,10 @@ export class ResourceGraphAdapter implements SourceAdapter {
             const response = await this.#http.fetch(url, {
                 method: 'POST',
                 headers: { authorization: `Bearer ${await this.#token()}`, 'content-type': 'application/json' },
-                body,
+                body: request,
                 signal: AbortSignal.any([signal, AbortSignal.timeout(remaining(deadline))]),
             });
-            const page = (await response.json().catch(() => ({}))) as GraphPage;
+            const body = parseBody(await response.text());
             if (response.status === 429 && attempt < MAX_THROTTLE_RETRIES) {
                 const wait = throttleWaitMs(response.headers);
                 if (Date.now() + wait >= deadline)
@@ -149,15 +165,22 @@ export class ResourceGraphAdapter implements SourceAdapter {
                 await sleep(wait, signal);
                 continue;
             }
-            if (!response.ok || page.error)
-                throw new PeriscopeError('source_error', errorText(page.error, response.status));
-            return page;
+            const error = (body as { error?: GraphError } | null | undefined)?.error;
+            if (!response.ok || error) throw new PeriscopeError('source_error', errorText(error, response.status));
+            const page = pageSchema.safeParse(body);
+            if (!page.success) {
+                throw new PeriscopeError(
+                    'source_error',
+                    'Resource Graph sent a page that cannot be read; run the query again'
+                );
+            }
+            return page.data;
         }
     }
 
     /** All rows of a query, page by page. */
     async *#rows(query: string, signal: AbortSignal, deadline: number): AsyncGenerator<Record<string, unknown>[]> {
-        let skipToken: string | undefined;
+        let skipToken: GraphPage['$skipToken'];
         do {
             if (signal.aborted) return;
             const page = await this.#page(query, skipToken, signal, deadline);
@@ -167,7 +190,7 @@ export class ResourceGraphAdapter implements SourceAdapter {
                     `Resource Graph cut the result off and cannot page it (a take or limit above ${PAGE_ROWS} rows); remove the take or limit, or aggregate further`
                 );
             }
-            if (page.data && page.data.length > 0) yield page.data;
+            if (page.data.length > 0) yield page.data;
             skipToken = page.$skipToken;
         } while (skipToken);
     }
@@ -186,7 +209,7 @@ export class ResourceGraphAdapter implements SourceAdapter {
             queryLanguage: 'KQL (Azure Resource Graph subset)',
             dialectHints: [
                 `Scope: ${scope}.`,
-                'Tables: resources, resourcecontainers, securityresources (Defender for Cloud), resourcechanges (last 14 days), authorizationresources, policyresources, advisorresources, …; describe lists them, describe(table) lists the types in one.',
+                'Tables: resources, resourcecontainers, securityresources (Defender for Cloud), resourcechanges (last 14 days), authorizationresources, policyresources, advisorresources, …; without a query this tool lists them, and with a table as path the types in one.',
                 "Filter by type first: securityresources | where type == 'microsoft.security/locations/alerts'.",
                 `Results are paged automatically. A take or limit above ${PAGE_ROWS} rows cannot be paged and fails; leave it out instead.`,
                 'There is no time range option: filter on the table’s own timestamps (e.g. properties.changeAttributes.timestamp in resourcechanges).',
@@ -217,7 +240,11 @@ export class ResourceGraphAdapter implements SourceAdapter {
         } satisfies DocumentStream;
     }
 
-    async describe(path: string | undefined, filter: string | undefined): Promise<unknown> {
+    async describe(
+        path: string | undefined,
+        filter: string | undefined,
+        signal: AbortSignal
+    ): Promise<Record<string, unknown>> {
         const matches = compileFilter(filter);
         if (!path) {
             return {
@@ -230,11 +257,10 @@ export class ResourceGraphAdapter implements SourceAdapter {
         const table = path.toLowerCase();
         if (!/^[a-z]+$/.test(table)) throw new PeriscopeError('invalid_argument', `Invalid table name '${path}'`);
         const types: { type: unknown; rows: unknown }[] = [];
-        const deadline = Date.now() + 120_000;
         for await (const rows of this.#rows(
             `${table} | summarize rows = count() by type | order by rows desc`,
-            AbortSignal.timeout(120_000),
-            deadline
+            signal,
+            Date.now() + DESCRIBE_TIMEOUT_MS
         )) {
             for (const row of rows) if (matches(String(row.type))) types.push({ type: row.type, rows: row.rows });
         }

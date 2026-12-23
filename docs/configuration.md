@@ -55,11 +55,13 @@ PERISCOPE_SOURCE_<i>_TYPE=…          # postgres | oracle | mssql | cosmos | bl
 PERISCOPE_SOURCE_<i>_<KEY>=…
 ```
 
+The name of a source is the name of its tool, so `get_result`, `read_result` and `cancel_query`, the tools for results, cannot be used.
+
 Keys for every source:
 
 | Key | Description |
 |---|---|
-| `DESCRIPTION` | Shown to the agent in `list_sources`; describe what the data is |
+| `DESCRIPTION` | Starts the description of the source's tool; describe what the data is |
 | `ROLES` | App roles, comma-separated: only callers who hold one of them see and use the source. Default: none, every caller may (see *Access per source* below) |
 | `MAX_QUERY_DURATION` | ISO 8601 duration, overrides the global default. For sources queried over HTTP (`loganalytics`, `resourcegraph`, `kim`, `rest`) it is also how long Periscope waits for an answer; Log Analytics itself ends a query after ten minutes |
 | `MAX_RESULT_BYTES` | Overrides the global default |
@@ -82,8 +84,9 @@ PERISCOPE_SOURCE_2_ROLES=Periscope.Finance, Periscope.Audit   # callers with eit
 - The roles are app roles of Periscope's app registration, assigned to users, groups or applications in Entra like
   the required role (the Terraform module creates them from `source_roles`). To group sources, give them the same
   role. A role value has no blanks and at most 120 characters.
-- To a caller without the role the source does not exist: `list_sources` leaves it out, `describe` and `query`
-  answer `unknown_source`, and its results answer like results that do not exist, whoever started them. Among the
+- To a caller without the role the source does not exist: its tool is not in their list of tools, a call to it is
+  answered like a call to a tool that does not exist, and its results answer like results that do not exist,
+  whoever started them. Among the
   callers who may use a source, results stay shared.
 - Roles are read from the token on every call. A role taken away is gone with the caller's next token (within the
   access token lifetime); a download URL issued before stays valid until it expires (`PERISCOPE_DOWNLOAD_URL_TTL`).
@@ -168,7 +171,7 @@ PERISCOPE_SOURCE_0_PASSWORD=…             # from the secret store
 ```
 
 **The network.** The source opens TCP connections to `HOST`:`PORT` and to nothing else: two when Periscope starts
-and every ten minutes while it is used (reading the server and its views), one per running query or `describe`, at
+and every ten minutes while it is used (reading the server and its views), one per running query or description, at
 most six at a time, and a short one that tells the server to stop a cancelled statement. With `AUTH=azure`, the
 token comes from Entra like every token of the identity.
 
@@ -194,7 +197,7 @@ PERISCOPE_SOURCE_0_SSH_HOST_KEY=SHA256:Zm9yLWV4YW1wbGUtb25seS1ub3QtYS1yZWFsLWtle
 **The account's rights.** `SELECT` on the tables and views agents should read, and `SHOW VIEW` on the same schemas:
 without it the account cannot read a view's definition, and a view whose definition is unread is blocked. Optionally
 `SELECT` on `mysql.func`, so Periscope can list loadable functions. Nothing else: `EXECUTE` only for a function named
-in `ALLOW_ROUTINES`. `list_sources` shows `read-only verified` for an account that holds no more than `SELECT` and
+in `ALLOW_ROUTINES`. The source's tool, called without arguments, shows `read-only verified` for an account that holds no more than `SELECT` and
 `SHOW VIEW`, `unverified` for one that holds roles (their privileges are not read), and `write-capable` otherwise.
 Periscope does not write whatever the account may do (concept §7.1 B).
 
@@ -299,7 +302,7 @@ Any HTTP API. The query is one HTTP request; the response body becomes the docum
 | `ALLOW_HEADERS` | Comma-separated headers agents may set, besides `accept`, `accept-language`, `content-type`, `if-none-match` and `if-modified-since`. Method override headers are never allowed. |
 | `SCRIPT` | An ES module exporting any of `check`, `prepare` and `transform`: rejects requests, adds credentials, pages and shapes responses (concept §4.2) |
 | `VAR_<NAME>` | A value for the script, available as `context.vars.<NAME>`; every `VAR_*` key is treated as a secret |
-| `GUIDE` | Usage notes for agents (endpoints, paging, field meanings), returned by `describe` |
+| `GUIDE` | Usage notes for agents (endpoints, paging, field meanings), returned when the source's tool is called without `query` |
 | `MAX_RESPONSE_BYTES` | Largest response body read into memory; default `67108864` (64 MiB). Linked files stream and are not limited by it |
 | `MAX_REQUESTS` | Most requests one query may send, pages and retries included; default `1000` |
 
@@ -354,7 +357,7 @@ contents stay on the server and are read through the result (concept §2, §6.1)
 | `PRIVATE_KEY` | Private key, instead of or in addition to `PASSWORD`, in the OpenSSH format (`-----BEGIN OPENSSH PRIVATE KEY-----`, as `ssh-keygen` writes it) or the older PEM format. Line breaks may be written as `\n` |
 | `PASSPHRASE` | Passphrase of an encrypted `PRIVATE_KEY` |
 | `HOST_KEY` | Fingerprints of the server's host key, comma-separated: `SHA256:…` as `ssh-keygen -l` prints them. Required. Periscope checks it on every connection and refuses a server that presents another key |
-| `TRUST_ANY_HOST_KEY` | `true`: accept whatever key the server presents, instead of `HOST_KEY`. For tests only: anyone who can answer at the address then gets the password; `list_sources` shows a warning |
+| `TRUST_ANY_HOST_KEY` | `true`: accept whatever key the server presents, instead of `HOST_KEY`. For tests only: anyone who can answer at the address then gets the password; the source's tool, called without arguments, shows a warning |
 | `LEGACY_ALGORITHMS` | `true`: also offer the older algorithms listed below; default `false` |
 | `ROOT` | Directory that queries are relative to and cannot leave; default `.`, the directory the server puts the user in |
 | `MAX_DEPTH` | Deepest directory level below `ROOT` a query enters; default `32` |
@@ -379,7 +382,7 @@ prints what the server presents, one line per key type with the fingerprint seco
 the network it is run in, so compare it with what the operator names. Periscope prefers the server's Ed25519 key,
 then ECDSA, then RSA; name the fingerprint of the first of these the server has, or all of them. Before a server
 changes its key, add the new fingerprint next to the old one. A source whose server presents another key does not
-start; `list_sources` shows the fingerprint that was presented.
+start; a call to its tool tells the fingerprint that was presented.
 
 **The network.** The source opens TCP connections to `HOST`:`PORT` and to nothing else: one when Periscope starts,
 then one per running query or file read, at most four at a time. A connection that is not in use is closed after 30

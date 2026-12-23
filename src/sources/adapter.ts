@@ -14,6 +14,7 @@ export interface SourceInfo {
     name: string;
     type: SourceType;
     description: string | undefined;
+    /** Part of the description of the source's tool: from the configuration alone, not from what the server says. */
     queryLanguage: string;
     dialectHints: string[];
     options: Record<string, string>;
@@ -87,7 +88,15 @@ export interface SourceAdapter {
     /** Connects lazily and runs startup checks (inventory, credential posture). */
     init(log: Logger): Promise<void>;
     info(): SourceInfo;
-    describe(path: string | undefined, filter: string | undefined): Promise<unknown>;
+    /**
+     * One level of the source's metadata; without a path, its top level. Nobody waits for the answer any more once
+     * `signal` fires; it goes with the requests whose client takes one.
+     */
+    describe(
+        path: string | undefined,
+        filter: string | undefined,
+        signal: AbortSignal
+    ): Promise<Record<string, unknown>>;
     /** Synchronous read-only guard: throws QueryRejectedError before any result exists. */
     validate(query: string, params: unknown, options: Record<string, unknown>): Promise<PreparedQuery>;
     execute(prepared: PreparedQuery, context: ExecutionContext): Promise<ResultStream>;

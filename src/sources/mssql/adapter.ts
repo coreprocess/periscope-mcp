@@ -13,7 +13,7 @@ import type {
     SourceInfo,
     TabularStream,
 } from '../adapter.ts';
-import { likePattern, parseOptions, remaining, splitPath } from '../common.ts';
+import { likePattern, parseOptions, remaining, SQL_LISTING_LIMIT, splitPath, upTo } from '../common.ts';
 import { loadMssqlInventory, type MssqlInventory } from './inventory.ts';
 import { checkReadOnlyStatement } from './lexer.ts';
 import { type MappedColumn, type MssqlColumnMetadata, mapMssqlColumn } from './types.ts';
@@ -427,7 +427,7 @@ export class MssqlAdapter implements SourceAdapter {
         }
     }
 
-    async describe(path: string | undefined, filter: string | undefined): Promise<unknown> {
+    async describe(path: string | undefined, filter: string | undefined): Promise<Record<string, unknown>> {
         const parts = splitPath(path);
         const pattern = likePattern(filter);
         return this.#rolledBack(async (transaction) => {
@@ -453,7 +453,7 @@ export class MssqlAdapter implements SourceAdapter {
             }
             if (parts.length === 1) {
                 const objects = await query(
-                    `SELECT TOP (2000) o.name AS name, CASE o.type WHEN 'U' THEN 'TABLE' ELSE 'VIEW' END AS kind,
+                    `SELECT TOP (${SQL_LISTING_LIMIT + 1}) o.name AS name, CASE o.type WHEN 'U' THEN 'TABLE' ELSE 'VIEW' END AS kind,
                             (SELECT SUM(p.rows) FROM sys.partitions p WHERE p.object_id = o.object_id AND p.index_id IN (0, 1)) AS estimated_rows,
                             CAST(ep.value AS nvarchar(4000)) AS comment
                      FROM sys.objects o
@@ -465,7 +465,8 @@ export class MssqlAdapter implements SourceAdapter {
                      ORDER BY o.name`,
                     { schema: parts[0] as string, pattern }
                 );
-                return { level: 'objects', schema: parts[0], objects };
+                const { listed, truncated } = upTo(SQL_LISTING_LIMIT, objects);
+                return { level: 'objects', schema: parts[0], objects: listed, truncated };
             }
             const [schema, name] = parts.slice(-2) as [string, string];
             const target = { schema, name };

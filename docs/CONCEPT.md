@@ -17,9 +17,9 @@ Writes cannot get through. Some source types never offer write operations at all
 **Goals**
 - One server, shipped as one Docker image, deployed per project and environment. Configuration through environment variables only.
 - Any number of named data sources per instance, each with a type and connection info.
-- **A small, generic tool set** that is the same for every source type. No type-specific tools.
+- **A small, generic tool set:** one tool per source, of the same form for every source type, and three tools for results. No type-specific tools.
 - **One way to retrieve data:**
-  1. `query` starts the query and returns a result ID.
+  1. The source's tool starts the query and returns a result ID.
   2. `get_result` reports status and metadata.
   3. `read_result` pages through the result in context, or a download URL fetches it in bulk.
 - **Large and long-running exports**, so agents can pull big datasets and work on them locally instead of in context.
@@ -61,7 +61,7 @@ About KIM: a KIM stage (`<org>.<solution>.<stage>`, e.g. `acme.crm.prod`) holds 
 
 About `rest`: a `rest` source reads one HTTP API. The agent writes the request the way it would in an `.http` file, and gets the response body as documents. The operator decides which requests are reads (`ALLOW`), how Periscope signs in and pages (`SCRIPT`), and what agents should know about the API (`DESCRIPTION`, `GUIDE`). So one source type covers APIs that Periscope has no adapter of its own for.
 
-About `sftp`: an `sftp` source reads one directory tree, the configured `ROOT` of one server, the way a `blob` source reads a container: the query selects files by a glob or prefix, the result is the listing, and contents stay on the server. What does not depend on the protocol (patterns, the walk with its limits, links, `describe`, pinned file references, one connection per query) is one shared layer for file trees (`sources/filetree/`), which the SFTP session plugs into.
+About `sftp`: an `sftp` source reads one directory tree, the configured `ROOT` of one server, the way a `blob` source reads a container: the query selects files by a glob or prefix, the result is the listing, and contents stay on the server. What does not depend on the protocol (patterns, the walk with its limits, links, describing, pinned file references, one connection per query) is one shared layer for file trees (`sources/filetree/`), which the SFTP session plugs into.
 
 ---
 
@@ -144,7 +144,7 @@ PERISCOPE_SOURCE_1_TYPE=blob
   - a source points at the result store
 
   This catches typos and stale entries early.
-- **`NAME`** is the identifier agents use in the `source` argument: lowercase, `[a-z0-9_-]`, unique per instance. The index only defines the order in `list_sources`.
+- **`NAME`** is the name of the source's tool (§5): lowercase, `[a-z0-9_-]`, unique per instance, and none of `get_result`, `read_result`, `cancel_query`. The index only defines the order of the tools.
 
 **Common keys:**
 
@@ -186,7 +186,7 @@ PERISCOPE_SOURCE_1_TYPE=blob
 
   A request is `{ method, url, headers, body }`, with lower-case header names and a string body. Every hook gets `context.vars`, `context.fetch` and `context.signal`. `transform` also gets `context.request`, the request the response answers before `prepare`, and `context.file(url, name?, size?)`, which returns a file link for a `GET` URL (§6.1), served under `name` (default: the URL's last path segment); `size`, if known, counts into the result's `blobBytes`. The module scope is the script's memory: a token kept there lasts until the process restarts and is separate per replica.
 - **`VAR_<NAME>`:** values for the script, as `context.vars.<NAME>`: sign-in URLs, user names, passwords, client secrets. All are treated as secrets.
-- **`GUIDE`:** usage notes for agents (endpoints, paging, what fields mean), returned by `describe`. `DESCRIPTION` stays the short summary in `list_sources`.
+- **`GUIDE`:** usage notes for agents (endpoints, paging, what fields mean), returned when the source is described (§5.1). `DESCRIPTION` stays the short summary at the start of the tool's description.
 - **`MAX_RESPONSE_BYTES`:** the largest response body Periscope reads into memory (default 64 MiB). Linked files stream and are not limited by it.
 - **`MAX_REQUESTS`:** the most requests one query may send; pages and retries count, redirect hops do not (default 1000).
 
@@ -266,22 +266,29 @@ The Terraform module (§8.3) generates these variables from a list of source obj
 
 ## 5. Tools
 
-Six generic tools, the same for every source type. The source type only changes the query language and a few `options`.
+Every source is a tool of its own, named as the source. A client that lets its user switch tools on and off thereby decides source by source what an agent reaches, and the list of tools is the list of sources: there is no tool that lists them. Three more tools work on results. The source type only changes the query language and a few `options`.
 
-| Tool                                      | Returns                                                                                                                                                                                                                                                                                                                                 |
-| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list_sources()`                          | The sources the caller may use (§7.3): name, type, description, query language, **dialect hints** (e.g. Oracle 19c rules, the KQL timespan default), the source's `options`, limits, active read-only layers, and credential state (`read-only verified` / `unverified` / `write-capable`; informational only). |
-| `describe(source, path?, filter?)`        | Metadata, inline, drilled down step by step (§5.1).                                                                                                                                                                                                                                                                                     |
-| `query(source, query, params?, options?)` | `{ resultId }`, immediately. Validation and guard errors are returned synchronously (§5.2).                                                                                                                                                                                                                                             |
-| `get_result(resultId, wait?)`             | Status and full result metadata: schema, row counts, part layout, download URLs and sizes, window limits (§5.3).                                                                                                                                                                                                                        |
-| `read_result(resultId, …window)`          | One window of the result, inline (§5.4).                                                                                                                                                                                                                                                                                                |
-| `cancel_query(resultId)`                  | Stops a running query. Parts already written stay readable until the result expires.                                                                                                                                                                                                                                                    |
+| Tool                                                 | Returns |
+| ---------------------------------------------------- | ------- |
+| `<source>(path?, filter?)`                           | Without `query`, describes the source, inline (§5.1): without `path` how to query it and its top level, with `path` one level of its metadata. |
+| `<source>(query, params?, options?)`                 | `{ resultId }`, immediately. Validation and guard errors are returned synchronously (§5.2). |
+| `get_result(resultId, wait?)`                        | Status and full result metadata: schema, row counts, part layout, download URLs and sizes, window limits (§5.3). |
+| `read_result(resultId, …window)`                     | One window of the result, inline (§5.4). |
+| `cancel_query(resultId)`                             | Stops a running query. Parts already written stay readable until the result expires. |
+
+The description of a source's tool says what an agent needs to choose it: the operator's `DESCRIPTION`, the source type and the query language. It is the same for every caller and does not change while the source's configuration stays the same, so that a client's list of tools stays the same.
+
+A caller gets the tools of the sources they may use (§7.3). `query` together with `path` or `filter` is rejected with `invalid_argument`, and so are `params` or `options` without `query`. An empty value (`""`, `{}`, `[]`, `null`) counts as left out.
 
 All tools carry the MCP annotations `readOnlyHint: true` and `destructiveHint: false`.
 
-### 5.1 `describe`
+### 5.1 Describing a source
 
-`describe` is the only tool that returns data inline. That's acceptable because it returns metadata, is bounded, and works by drilling down. `filter` is a name pattern that narrows large levels.
+Called without `query`, a source's tool describes the source. It is the only call that returns data inline. That's acceptable because it returns metadata, is bounded, and works by drilling down. `filter` is a name pattern that narrows large levels; it applies to the names one level below `path`. A level that is listed only up to a limit says with `truncated` whether there is more than the answer shows; `filter` or a deeper `path` leads to the rest.
+
+Without `path` the answer also carries `source`: the source's name, type and description, the query language, **dialect hints** (e.g. Oracle 19c rules, the KQL timespan default), the source's `options` and the form of its `params`, limits, active read-only layers, and credential state (`read-only verified` / `unverified` / `write-capable`; informational only). An agent calls the tool once without arguments before its first query. If the source is reachable but its top level cannot be listed, for example because the credential may read one container and not list them all, the answer still carries `source`, and `error` (code and message) in place of the listing.
+
+The call has a time limit of 45 s that covers connecting to the source, if that is still under way, and the listing. When it is over the caller gets the error `timeout`, and requests that are still running are given up where the client library takes a signal for them (Cosmos, Blob, Log Analytics, Resource Graph, Redis, KIM, SFTP). Connecting goes on: others may be waiting for it, and the next call finds it done.
 
 | Type           | `path` levels                                                                                                                                                                                                                                                                                                                                                                                    |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -293,15 +300,15 @@ All tools carry the MCP annotations `readOnlyHint: true` and `destructiveHint: f
 | `blob`         | containers → `container/prefix/` lists sub-prefixes and blobs one level deep, with counts                                                                                                                                                                                                                                                                                                        |
 | `loganalytics` | (none) lists tables with data in the default timespan and their row counts → `Table` returns `getschema`                                                                                                                                                                                                                                                                                         |
 | `resourcegraph` | (none) lists the Resource Graph tables with what they contain → `table` lists the resource types in it with row counts |
-| `redis`        | (none) returns a server summary (version, mode, keys per database, used memory) and a **key-prefix overview** from a sampled `SCAN`: prefixes split at `:`, with estimated counts and types → `prefix:` lists sub-prefixes and sample keys → an exact key returns type, TTL, size (`STRLEN`/`HLEN`/`LLEN`/`SCARD`/`ZCARD`/`XLEN`), encoding, memory usage, and for streams their consumer groups |
+| `redis`        | (none) returns a server summary (version, mode, keys per database, used memory) and a **key-prefix overview** from a sampled `SCAN`: prefixes split at `:`, with estimated counts and types → `prefix:` lists sub-prefixes and sample keys. At most 200 prefixes and 50 keys are listed (`truncated`), out of about 10,000 keys looked at; `complete` says whether these were all → an exact key returns type, TTL, size (`STRLEN`/`HLEN`/`LLEN`/`SCARD`/`ZCARD`/`XLEN`), encoding, memory usage, and for streams their consumer groups |
 | `kim`          | (none) lists the stage's collections → `collection` (dotted alias or id) lists its sub-collections and the types of its objects with object counts (a census query `summarize n = count() by app = $::descriptor`, type titles from the type definitions) → `collection/type` lists the type's properties with shape names, args, and the required, title, sensitive and secret flags            |
 | `rest`         | (none) returns the base URL, the allowed requests, the headers agents may set, and the operator's `GUIDE`                                                                                                                                                                                                                                                                                        |
 | `sftp`         | (none) lists the directories and files of the root, one level deep, each directory with the number of its entries (counted up to 10,000) → `dir/sub` lists that directory the same way. At most 1,000 entries are listed per level; `counts` says how many there are                                                                                                                  |
 
-### 5.2 `query`
+### 5.2 Querying a source
 
 ```
-query(source, query, params?, options?) → { resultId }
+<source>(query, params?, options?) → { resultId }
 ```
 
 - **`query`** is SQL (Postgres, Oracle, MySQL and MariaDB), T-SQL (SQL Server), Cosmos SQL or KQL (Log Analytics, Resource Graph). For `blob` sources it is a glob or prefix relative to the container (`invoices/2026/**/*.pdf`), for `sftp` sources one relative to the root directory (`inbound/partner-a/*.csv`). For `kim` sources it is one query text in either KIM query language (§2). For `rest` sources it is one HTTP request: `METHOD URL` on the first line, optional `name: value` header lines, then a blank line and the body; a URL starting with `/` is appended to `BASE_URL`.
@@ -414,10 +421,10 @@ read_result(resultId, file)                                # blob, SFTP, KIM and
 ### 5.5 Typical agent flow
 
 ```
-list_sources()                                                → appdata (cosmos), …
-describe("appdata", "main/claims")                            → partition key, inferred schema
-query("appdata", "SELECT * FROM c WHERE c.year = @y",
-      { "@y": 2026 }, { "container": "claims" })              → r_7Hq2kV
+appdata()                                                     → how to query it (cosmos), its databases
+appdata(path: "main/claims")                                  → partition key, inferred schema
+appdata(query: "SELECT * FROM c WHERE c.year = @y",
+        params: { "@y": 2026 }, options: { "container": "claims" }) → r_7Hq2kV
 read_result("r_7Hq2kV", limit: 20)                            → first rows, while still running
 get_result("r_7Hq2kV", wait: 10)                              → succeeded, 1.8M rows, 19 files, 412 MB
 M="<download.manifestUrl>"; B="${M%/manifest.json}"
@@ -561,14 +568,14 @@ Replicas cache block indexes and Parquet footers in a small in-memory LRU, so co
 
 ### 6.3 Execution
 
-- **Jobs** run in the replica that accepted the `query` call. `state.json` holds a heartbeat. If a replica dies, the result reads as `failed` (with partial data, if any) once the heartbeat is 30 s old, and the agent can re-run the query. A running replica stores that outcome with a sweep (every ten minutes) once the heartbeat is five minutes old, and writes the query's `query.end` to the audit log; the longer wait keeps it from overwriting what a replica that is only slow would still store. A replica that shuts down (SIGTERM) takes no new queries, fails its running jobs at once with code `internal`, including one that is just starting, and waits up to 5 s until their final manifests are stored, so `get_result` reports the restart right away. The sweep deletes only what has expired: a result it cannot read at the moment is left for the next sweep, and so is a query that has stored its state but not yet its manifest. A manifest cut off by a crash counts as none.
+- **Jobs** run in the replica that accepted the query. `state.json` holds a heartbeat. If a replica dies, the result reads as `failed` (with partial data, if any) once the heartbeat is 30 s old, and the agent can re-run the query. A running replica stores that outcome with a sweep (every ten minutes) once the heartbeat is five minutes old, and writes the query's `query.end` to the audit log; the longer wait keeps it from overwriting what a replica that is only slow would still store. A replica that shuts down (SIGTERM) takes no new queries, fails its running jobs at once with code `internal`, including one that is just starting, and waits up to 5 s until their final manifests are stored, so `get_result` reports the restart right away. The sweep deletes only what has expired: a result it cannot read at the moment is left for the next sweep, and so is a query that has stored its state but not yet its manifest. A manifest cut off by a crash counts as none.
 - **Long-running queries** are bounded by `MAX_QUERY_DURATION` and `MAX_RESULT_BYTES` per source. They are independent of HTTP and MCP request timeouts.
 - **A job never waits for its source to stop.** When a query is cancelled, reaches its maximum duration or is interrupted by a shutdown, the source is told to stop (below), and the job ends in the same moment: it stores `cancelled` or `failed` and writes its `query.end`, whether or not the source's client reacts. A client that ignores the abort is left behind; what it still does has no taker.
 - **Per source type:**
-  - **Postgres:** server-side cursor inside the read-only transaction; `statement_timeout` is set from `MAX_QUERY_DURATION`.
+  - **Postgres:** server-side cursor inside the read-only transaction; `statement_timeout` is set from `MAX_QUERY_DURATION`. Every query and every description holds one of at most ten connections per source; two more are kept for what a query needs while it holds its own: the names of its column types and its cancellation.
   - **Oracle:** `queryStream` with a large fetch array size; `callTimeout` per round trip.
   - **SQL Server:** a streaming request inside the transaction, paused and resumed for backpressure; its request timeout is set from the time left until `MAX_QUERY_DURATION`.
-  - **MySQL and MariaDB:** every query and every `describe` has a connection of its own, at most six per source; further ones wait. Rows are streamed, paused and resumed for backpressure. The server's own limit for a statement (`max_execution_time`, on MariaDB `max_statement_time`) is set from the time left until `MAX_QUERY_DURATION`, so the server ends a statement even when nobody tells it to. With `SSH_HOST`, each of these connections has an SSH connection of its own, which ends with it.
+  - **MySQL and MariaDB:** every query and every description has a connection of its own, at most six per source; further ones wait. Rows are streamed, paused and resumed for backpressure. The server's own limit for a statement (`max_execution_time`, on MariaDB `max_statement_time`) is set from the time left until `MAX_QUERY_DURATION`, so the server ends a statement even when nobody tells it to. With `SSH_HOST`, each of these connections has an SSH connection of its own, which ends with it.
   - **Cosmos:** paged query iteration, parallel across feed ranges, throttled to `MAX_RU_PER_SEC` so exports don't starve the application (429s). Uses priority-based execution if `LOW_PRIORITY` is set and the account supports it.
   - **Log Analytics:** Periscope asks the service to hold a query for as long as it may still run, at most the service's own ten minutes (`Prefer: wait`). A single query is capped by the service (about 500k rows and ~100 MB). Periscope splits large queries into time windows and writes one or more parts per window. Queries that can't be split (e.g. global aggregations) fail with a clear error when they exceed the cap.
   - **Resource Graph:** pages of 1,000 rows, followed by the service's skip token. A throttled request (`429`) waits for the identity's quota to reset (`x-ms-user-quota-resets-after`, or `Retry-After`) and is retried up to five times within `MAX_QUERY_DURATION`. A query with a `take` or `limit` above 1,000 rows can't be paged; Resource Graph cuts it off, and Periscope fails it as `too_large` instead of returning a partial result.
@@ -580,10 +587,10 @@ Replicas cache block indexes and Parquet footers in a small in-memory LRU, so co
   - **REST:** one request at a time, the next one only after `transform` returned it, up to `MAX_REQUESTS`. Every response body is capped at `MAX_RESPONSE_BYTES`. Redirects are followed by Periscope itself, at most five hops, each one guarded (§7.1 C).
 - **Limits:** concurrent queries per user, result size and duration per source, and a total size limit for the result store.
 - **Cancellation:** `cancel_query` ends the job as described and returns its final status. For a query that another replica runs it leaves a marker, which that replica finds within 5 s, and waits up to 7 s for the outcome. How each source is told to stop, on a cancellation as on a timeout:
-  - **Postgres:** `pg_cancel_backend` on Periscope's own session. If the server does not answer within 5 s (a dead network path), the connection is closed, so it does not stay taken from the pool; the cancellation itself has the same limit. The connection goes back to the pool only after the cancellation has run, so it cannot hit the next query on the same session. A connection that is lost while in use fails its query at once and leaves the pool.
+  - **Postgres:** `pg_cancel_backend` on Periscope's own session, sent over one of the connections kept for that (above). If the server does not answer within 5 s (a dead network path), the connection is closed, so it does not stay taken from the pool; the cancellation itself has the same limit. The connection goes back to the pool only after the cancellation has run, so it cannot hit the next query on the same session. The server drops a cancellation that arrives between preparing and executing a query, so it is repeated until the query has ended. A connection that is lost while in use fails its query at once and leaves the pool.
   - **Oracle:** `connection.break()`; every round trip is also limited by `callTimeout`. The connection of an aborted query is closed, not reused.
   - **SQL Server:** `request.cancel()` (a TDS attention) on the statement that runs, a plan request included; the driver closes a connection that does not acknowledge it within 5 s.
-  - **MySQL and MariaDB:** `KILL QUERY` for the query's connection, sent over a second connection, because closing a connection does not stop a statement that is still computing; then the query's connection is closed, and with it its SSH tunnel, if it has one.
+  - **MySQL and MariaDB:** `KILL CONNECTION` for the query's connection, sent over a second connection, because closing a connection does not stop a statement that is still computing, and the server forgets a `KILL QUERY` that arrives before the statement has started; then the query's connection is closed, and with it its SSH tunnel, if it has one.
   - **Cosmos:** every query has a client of its own whose requests all carry the query's abort signal: page requests, the query plan, and the reads of partition key ranges and of the account that the SDK sends without the signal. A request in flight is aborted; whatever the SDK retries afterwards (it sleeps through the wait of a `429` and retries reads that timed out) no longer reaches the account.
   - **Blob:** the abort signal goes with every list, tag search and property request.
   - **SFTP:** the query's connection is closed, which ends whatever the server was doing for it; SFTP has no request that cancels another. A file read ends the same way at the source's `MAX_QUERY_DURATION`. A connection belongs to the abort signal of the query that holds it, not of the one it was opened for.
@@ -789,7 +796,7 @@ The Cosmos NoSQL query language has no DML, and UDFs cannot write, so query stri
 **KIM.** Neither KIM query language has a writing clause. Periscope talks to KIM with no SDK, through one HTTP client of its own, in three layers:
 1. **Credential.** A service account API key with only KIM's built-in _Reader_ role. Periscope exchanges it at `/rpc/identity/exchangeApiKey` for a token valid for one hour, and exchanges it again before it expires and on a `401`.
 2. **Wire allowlist** (table above) in that client. Every request, including Periscope's own describe and file reads, is checked before it leaves the process.
-3. **Query check**, synchronous in `query`. A lexer that understands KIM strings, comments, URLs and constructor payloads requires:
+3. **Query check**, synchronous when the query starts. A lexer that understands KIM strings, comments, URLs and constructor payloads requires:
    - exactly one query, starting with `from`, `at` or `referrers of`
    - no `reveal` unless `ALLOW_REVEAL`: it discloses masked values, and KIM audits it
    - URLs (any `scheme://`) and `Reference(…)` literals only under the configured origin and stage, spelled exactly: no case variants, dot segments or encoded dots
@@ -801,7 +808,7 @@ The credential is reported as `unverified`: KIM grants what the service account 
 1. **A client that can only read.** Periscope speaks SFTP with a small client of its own (`sources/sftp/protocol.ts`) that has code for the eight requests in the table and for no other: there is no function that builds a writing request. The interface the rest of Periscope sees (`TreeSession`: list a directory, say where a path leads, open a file for reading) has no writing operation either.
 2. **SFTP request check.** Every request the client sends passes one function, which lets a packet through only if it is exactly one of those requests in its exact form: an `OPEN` must carry the flag `READ` alone and no attributes, and a packet with trailing bytes or of an unknown type is refused.
 3. **SSH wire guard.** The library builds each SSH message in a method of its protocol object. When a connection is opened, Periscope replaces every such method that the connection does not need with one that throws: of the messages that start something at the server, only opening a session channel and starting the subsystem named `sftp` remain. A method the guard does not know (one a later version of the library adds) is blocked. The guard also reads the data sent on the channel and passes only whole SFTP requests that layer 2 allows, so even code that got hold of the connection, the library's own SFTP client included, cannot send a write.
-4. **Host key pinning.** The server must present a host key whose SHA-256 fingerprint is configured (`HOST_KEY`), on every connection, before the password or a signature is sent. A source without a fingerprint does not start; `TRUST_ANY_HOST_KEY` switches the check off for tests and shows as a warning in `list_sources`.
+4. **Host key pinning.** The server must present a host key whose SHA-256 fingerprint is configured (`HOST_KEY`), on every connection, before the password or a signature is sent. A source without a fingerprint does not start; `TRUST_ANY_HOST_KEY` switches the check off for tests and shows as a warning where the source is described (§5.1).
 
 Queries stay under the configured `ROOT`: a path with a `.` or `..` segment is rejected, and a symbolic link is followed only after the server said where it leads (`REALPATH`) and Periscope found every directory on the way to that place to be under the root and no link itself (`LSTAT`). Directories are opened by that verified path, each one checked not to be a link before it is listed, so a server that reports links as directories is not followed out of the root either.
 
@@ -809,7 +816,7 @@ The credential is reported as `unverified`: SFTP has no way to ask what a user m
 
 #### B. Free-form query languages, filtered: Postgres, Oracle, SQL Server, MySQL and Redis
 
-Several independent layers per type. All guard checks run synchronously in `query`, before a result is created.
+Several independent layers per type. All guard checks run synchronously when a query starts, before a result is created.
 
 **Postgres**
 1. **Engine: read-only transaction.** Every query runs as `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL statement_timeout = …; <query>; ROLLBACK`. There is never a COMMIT. Postgres itself then rejects INSERT/UPDATE/DELETE/MERGE, all DDL, GRANT/REVOKE, TRUNCATE and sequence changes. That includes writes inside functions and to foreign tables.
@@ -874,11 +881,11 @@ SQL Server has no read-only transaction mode, and T-SQL runs several statements 
    - no `;`, except one trailing `;`, which is removed before the statement is sent
 3. **Routine inventory** (at startup, refreshed every 10 minutes). User-defined functions cannot change data, but the experiments showed that a function can still run extended stored procedures (`EXEC xp_msver` inside a function worked). So:
    - Functions whose definition uses `EXEC`, `xp_…`, `sp_OA…` (OLE Automation) or a remote rowset, CLR functions, and functions whose definition cannot be read are always blocked.
-   - **Strict mode.** If the login is `sysadmin`, `xp_cmdshell`, OLE Automation or CLR is enabled, the database is `TRUSTWORTHY`, or linked servers exist, every user-defined function is blocked unless allowlisted with `ALLOW_ROUTINES`, and so is every view whose definition cannot be read. `list_sources` names the reasons.
+   - **Strict mode.** If the login is `sysadmin`, `xp_cmdshell`, OLE Automation or CLR is enabled, the database is `TRUSTWORTHY`, or linked servers exist, every user-defined function is blocked unless allowlisted with `ALLOW_ROUTINES`, and so is every view whose definition cannot be read. The source's description (§5.1) names the reasons.
    - Views and functions that reference a linked server are blocked unless `ALLOW_LINKED_SERVERS`.
 
    Everything that depends on a blocked object (per `sys.sql_expression_dependencies`) is blocked too, transitively. Where the login may not read that view (Microsoft Fabric denies it to everyone), nobody can tell which function or view leads to a blocked one: if a function is blocked, or a linked server exists and is not allowed, every function and view is blocked unless allowlisted; if neither is the case, nothing more is, because there is nothing a view could reach. Matching is **by name**, as for Oracle. A reviewed routine can be cleared per source with `ALLOW_ROUTINES`; its dependents are then not blocked because of it.
-4. **Read-only replica (optional, engine-side).** With `READ_INTENT`, connections use `ApplicationIntent=ReadOnly` and are routed to a readable secondary where the service provides one; the engine then rejects every write. Periscope reports this in `list_sources` when the database's `Updateability` (`DATABASEPROPERTYEX`) is `READ_ONLY`.
+4. **Read-only replica (optional, engine-side).** With `READ_INTENT`, connections use `ApplicationIntent=ReadOnly` and are routed to a readable secondary where the service provides one; the engine then rejects every write. Periscope reports this where it describes the source (§5.1) when the database's `Updateability` (`DATABASEPROPERTYEX`) is `READ_ONLY`.
 
 The credential is reported as write-capable if the login is `sysadmin`, `db_owner`, `db_datawriter` or `db_ddladmin`, or holds `INSERT`, `UPDATE`, `DELETE`, `ALTER` or `CREATE TABLE` on the database, unless it is connected to a read-only replica.
 
@@ -957,7 +964,7 @@ HTTP methods say whether a request writes only by convention, and an API may off
 2. **No method override.** The headers `X-HTTP-Method-Override`, `X-HTTP-Method` and `X-Method-Override` and query parameters of these names or `_method` are always rejected: a server may treat a `GET` that carries one as a `DELETE`.
 3. **Agent input is limited.** An agent may set only the headers in `ALLOW_HEADERS` and a few harmless defaults, never credentials, and a `GET` or `HEAD` has no body. Periscope adds credentials through the script.
 4. **Script check (optional).** The script's `check` sees every request and rejects one by throwing, for rules a path pattern cannot express (a query parameter's value, a body field).
-5. **Wire guard.** All of this is checked synchronously in `query`, and again for every request that leaves the process: after `prepare` changed it, for every `next` request of `transform`, for every redirect hop and for every file read. Periscope follows redirects itself; for each hop `prepare` runs again for the new URL, so credentials reach another origin only if the script adds them there.
+5. **Wire guard.** All of this is checked synchronously when a query starts, and again for every request that leaves the process: after `prepare` changed it, for every `next` request of `transform`, for every redirect hop and for every file read. Periscope follows redirects itself; for each hop `prepare` runs again for the new URL, so credentials reach another origin only if the script adds them there.
 
 **Signing in as Periscope's identity.** With `AUTH=azure`, Periscope adds an Entra token of its own identity (`DefaultAzureCredential`, scope `AUTH_SCOPE`) to the requests of a source:
 - **Only to the configured origins.** The token goes to the origin of `BASE_URL` and to the origins in `AUTH_ORIGINS`, each of which must be the origin of an `ALLOW` rule. A redirect hop or a linked file on any other origin is requested without it. An origin on plain `http` is refused at startup, except `localhost`.
@@ -977,7 +984,7 @@ The token says who Periscope is, not what it may do: the API grants what the ide
 - **Read-only does not mean no load.** Large queries put real load on sources. The mitigations are duration and size limits per source, a Cosmos RU budget, concurrency limits, and cancellation. Operators should take care when connecting production sources (§7.3).
 - **APIs that write on a read.** An HTTP API that changes data on a `GET` defeats a `rest` allowlist that covers the path. Such paths must stay out of `ALLOW`.
 - **What an allowlisted MySQL function does outside the data.** A function cleared with `ALLOW_ROUTINES` cannot change data, because the session refuses it. It can take a named lock or call a loadable function, as far as its definer may. That is what the review before allowing it is for.
-- **Loadable MySQL functions the account cannot list.** Without `SELECT` on `mysql.func`, a loadable function that carries a name of the reviewed list which the server does not have itself, and that runs without arguments, is taken for the server's own. `list_sources` says when the list could not be read.
+- **Loadable MySQL functions the account cannot list.** Without `SELECT` on `mysql.func`, a loadable function that carries a name of the reviewed list which the server does not have itself, and that runs without arguments, is taken for the server's own. The source's description (§5.1) says when the list could not be read.
 - **Links on an SFTP server can change under a query.** The check of where a link leads and the read that follows are two requests. Someone who can change links on the server while a query runs can make a read land outside `ROOT`, as far as the server's user may read there. Where that matters, the server must confine the user itself (a chroot).
 - **Reading leaves traces at an SFTP server.** A server may update access times and write a transfer log; that is the server's doing, not a request of Periscope's.
 
@@ -1078,7 +1085,7 @@ Periscope is the **authorization server** towards MCP clients and an ordinary **
 
 - **The required role.** Every caller needs the app role `PERISCOPE_AUTH_REQUIRED_ROLE` (by default `Periscope.Reader`). It opens the server and every source that names no roles of its own, including downloads. A deployment that sets nothing else has this one role.
 - **Roles per source.** A source may name app roles (`ROLES`); only a caller who holds one of them, besides the required role, may use it. Sources that name the same role form a group, and a source may belong to several.
-  - To anyone else the source does not exist: `list_sources` leaves it out, and `describe` and `query` answer `unknown_source`, exactly as for a name that is not configured.
+  - To anyone else the source does not exist: its tool is not in their list of tools, and a call to it is answered exactly as a call to a tool that no source is named like.
   - Roles come from the token (`roles` claim) and are checked on every call. In broker mode they are re-read at every refresh, so a role taken away is gone within the access token lifetime.
   - Local callers (`stdio`, `PERISCOPE_AUTH_MODE=none`) have no roles and may use every source.
 - **Results follow their source.** A result is just the output of a read-only query, and anyone who may use the source could run the same query:
@@ -1110,12 +1117,12 @@ Periscope uses **its own user-assigned managed identity** and its own secrets. D
 | MySQL / MariaDB  | An account with `SELECT` and `SHOW VIEW` on the schemas agents read and nothing else, plus `SELECT` on `mysql.func` so loadable functions can be listed; Entra auth for the managed identity (Azure Database for MySQL), otherwise the existing credential. | No (layers B1–B4)                                                             |
 | **Result store** | Managed identity, _Storage Blob Data Contributor_ scoped to the result container only                                                                                                                                                                    | n/a. This is Periscope's own storage, never a source.                         |
 
-`list_sources` reports the credential state for information only. No source is refused because its credential can write.
+A source's tool reports the credential state, when it describes the source without `path`, for information only. No source is refused because its credential can write.
 
 ### 7.5 Data protection and audit
 
 - **Audit log** as JSONL to stdout, collected by the platform's log pipeline. Every MCP call is logged, with timestamp, user (`oid`, `upn`), source, tool, query text, result ID, row count, bytes, duration and outcome. Guard rejections are logged with their reason, and so are **URL issuance and every download** (result, part, bytes, client IP). Result data is never logged. Every `query.start` is followed by a `query.end` with the status and, for a query that did not succeed, the error code: also after a cancellation, a timeout and a shutdown, and, written by a later sweep, for a query whose replica died (§6.3).
-- **Errors to clients are summaries.** A driver or SDK error reaches the agent as its first line (at most 300 characters). Hostnames, request paths, headers and credential chains that follow go only to the operational log, together with the full error. The same holds for a source that failed to initialize: `list_sources` shows the short reason and retries the source once its retry time (one minute) has passed.
+- **Errors to clients are summaries.** A driver or SDK error reaches the agent as its first line (at most 300 characters). Hostnames, request paths, headers and credential chains that follow go only to the operational log, together with the full error. The same holds for a source that failed to initialize: a call to its tool answers with the short reason and retries the source once its retry time (one minute) has passed.
 - **Results are data at rest.** Query results are a copy of source data in Periscope's private result store, encrypted at rest and deleted after `PERISCOPE_RESULTS_RETENTION`. Blob contents and offloaded KIM contents are the exception: they are never copied, only referenced. Operators choose the retention to match their data-protection rules.
 - **Data leaves the network.** Windows go into LLM context, and downloads land in agent sandboxes. Access is therefore limited to the members of the app role. Connecting production or personal data is an explicit operator decision per deployment.
 - **No table or column filters inside Periscope** for the data of a source. They would be easy to get around with views and functions. Where finer scoping is needed, it belongs in the database (grants). The one exception is what a Postgres server stores about credentials (§7.6): those relations are the server's own, few and known by name, and the grants that would close them are the ones a role that reads all data is given.
@@ -1137,7 +1144,7 @@ A Postgres server keeps secrets in relations of its own: the options of user map
 3. **Views.** A view (or materialized view) that reads a closed relation is blocked like one that calls a blocked function, transitively.
 4. **Functions.** Blocked by name are the functions that hand out the same content without naming a relation: settings (`current_setting`, `pg_show_all_settings`, `pg_show_all_file_settings`, `pg_hba_file_rules`, `pg_ident_file_mappings`; `SHOW` is no `SELECT`), statement texts (`pg_stat_get_activity`, `pg_stat_get_backend_activity`, `pg_stat_statements*` and with it the view `pg_stat_statements`, `pg_prepared_statement`, `pg_cursor`), `pg_stat_get_wal_receiver`, and every function of the schema `azure_ai`, also under its bare name. The functions that run a query given as text or read a relation given by name were blocked before (§7.1 B). `current_setting` is blocked in a query, where the caller picks the setting; a view that calls it shows the setting its author chose and stays readable.
 
-**Limits.** Definitions stay readable: the text of views, functions, defaults and comments (`pg_views`, `pg_proc`, `describe`), and the options of tables and of foreign table columns that `pg_class` and `pg_attribute` carry. A secret someone wrote into one of them is shown. A user-defined function that reads a closed relation hands out what it reads; in strict mode such functions are blocked unless allowlisted, otherwise they are trusted like the rest of the database's code. A relation an extension adds to `pg_catalog` is known under its bare name once the inventory has been read again (every ten minutes); with its schema it is closed at once. The `azure_ai` part follows the extension's documentation and is tested against a schema of that name, not against the extension.
+**Limits.** Definitions stay readable: the text of views, functions, defaults and comments (`pg_views`, `pg_proc`, the description of a relation), and the options of tables and of foreign table columns that `pg_class` and `pg_attribute` carry. A secret someone wrote into one of them is shown. A user-defined function that reads a closed relation hands out what it reads; in strict mode such functions are blocked unless allowlisted, otherwise they are trusted like the rest of the database's code. A relation an extension adds to `pg_catalog` is known under its bare name once the inventory has been read again (every ten minutes); with its schema it is closed at once. The `azure_ai` part follows the extension's documentation and is tested against a schema of that name, not against the extension.
 
 ---
 
@@ -1231,7 +1238,7 @@ src/
   index.ts                 CLI entry: transport selection, --env-file
   config/                  env discovery, zod schema per type
   auth/                    PRM endpoint, JWT validation, role checks; broker (authorization server in front of Entra)
-  tools/                   the six MCP tools
+  tools/                   the tool of each source and the three for results
   results/                 job runner, manifest, schema inference, result store (azureblob, filesystem)
     writers/               Parquet (row groups + page index), block-gzip NDJSON (+ block index),
                            file copy (+ line index for text)
@@ -1304,7 +1311,7 @@ Each source adapter implements just three operations: `describe`, `validate` (sy
 
   - SSH tunnel of a MySQL source: on a guarded connection, forwarding to another host or port, a second connection to the database, commands, shells, SFTP, and forwarding of a port or socket from the server's side. A control shows that the same user does these without the guard
 
-  - SFTP: commands, shells, port and socket forwarding and another subsystem on a guarded connection; writes, renames, deletes, mode and time changes and links through the SSH library's own SFTP client on such a connection; writing requests as raw bytes, alone and behind a reading one; paths with `..` and links out of the root, for queries, `describe` and file reads. A control shows that the same user writes without the guard
+  - SFTP: commands, shells, port and socket forwarding and another subsystem on a guarded connection; writes, renames, deletes, mode and time changes and links through the SSH library's own SFTP client on such a connection; writing requests as raw bytes, alone and behind a reading one; paths with `..` and links out of the root, for queries, describing and file reads. A control shows that the same user writes without the guard
 
   This is complemented by property-based fuzzing of the Oracle lexer, and by unit tests of the KIM lexer, paging plans, anchor literals and wire allowlist, and of the REST request parser and allowlist.
 - **Pass criteria:**
@@ -1315,7 +1322,7 @@ Each source adapter implements just three operations: `describe`, `validate` (sy
   - no imports of the result store writer from `sources/`
 
 **Results and downloads.**
-- End to end: `query` → `read_result` while running → `get_result` → download → checksum.
+- End to end: a query through the source's tool → `read_result` while running → `get_result` → download → checksum.
 - Range requests, resume after interruption, DuckDB reading Parquet parts over HTTP.
 - **Manifest and indexes:** relative paths resolve correctly (including blob names that need percent-encoding); every listed gzip block, fetched alone by Range, decompresses to exactly `rowCount` rows; Parquet index row groups and stats match the file footer and the actual data; a manifest read during a running query only lists complete parts; `state.json` is never served.
 - **Block-gzip compatibility:** multi-block `.ndjson.gz` parts read completely and identically with `zcat`, `gzip -d`, Python `gzip`, pandas and DuckDB `read_json`. This guards against readers that stop after the first gzip member.
@@ -1323,10 +1330,10 @@ Each source adapter implements just three operations: `describe`, `validate` (sy
 - **No transport re-encoding:** downloads through the reference gateway arrive byte-identical (checksum) with and without `Accept-Encoding`.
 - Parquet type mapping: a round trip per source type covering every supported column type, including the edge cases (unconstrained decimals, time zones, JSON, vectors, LOBs), checked with DuckDB and pyarrow as readers.
 - URL tampering and expiry.
-- Roles per source, with three callers and two sources end to end: a caller without the role does not see the source in `list_sources`, gets `unknown_source` from `describe` and `query`, and `not_found` for a result of that source from `get_result`, `read_result` and `cancel_query`; a caller with one of several roles gets everything; a source without roles stays open to all.
+- Roles per source, with three callers and two sources end to end: a caller without the role does not have the source's tool, is answered as for a tool that does not exist when they call it, and gets `not_found` for a result of that source from `get_result`, `read_result` and `cancel_query`; a caller with one of several roles gets everything; a source without roles stays open to all.
 - The Log Analytics check for queries that stay in their workspace: each cross-resource function, in every spelling (case, blanks, bracket-quoted), and the same words in strings, comments and column names, which pass.
 - SFTP: globs and prefixes, a directory of 3,000 entries read in pages, names with umlauts and spaces, line windows and ranged reads of files, a file changed after the query (`412`), links, the depth and entry limits, a wrong host key, sign-in by password and by an encrypted key, old algorithms only on request, and a cancelled query whose connection is gone at the server.
-- MySQL and MariaDB, on each tested server: every column type without loss (64-bit and unsigned integers, decimals of 38 and 65 digits, `BIT`, `TIME` beyond a day, `latin1` text, emoji, binary), dates no calendar has, parameters with quotes and backslashes under both escape modes, `describe`, a cancelled and a timed-out statement that is gone from the server's process list, a connection given back after an abort, and TLS that is required, verified and never fallen back from. Through an SSH server: a database that has no address outside the network it shares with the SSH server, TLS to it inside the tunnel, a cancelled statement, a wrong host key, and no SSH connection left at the server afterwards.
+- MySQL and MariaDB, on each tested server: every column type without loss (64-bit and unsigned integers, decimals of 38 and 65 digits, `BIT`, `TIME` beyond a day, `latin1` text, emoji, binary), dates no calendar has, parameters with quotes and backslashes under both escape modes, describing, a cancelled and a timed-out statement that is gone from the server's process list, a connection given back after an abort, and TLS that is required, verified and never fallen back from. Through an SSH server: a database that has no address outside the network it shares with the SSH server, TLS to it inside the tunnel, a cancelled statement, a wrong host key, and no SSH connection left at the server afterwards.
 - Blob references: download and line windows of an unchanged blob; a blob changed or deleted after the query returns `412`/`404`; references to versions and snapshots stay valid; line index built on first use.
 - Cancellation; a replica dying mid-job (heartbeat expiry → `failed`, stored and audited by the next sweep).
 - **Queries that do not come back:** sources whose client neither answers nor reacts to the abort (the job still ends at once as `cancelled`, `timeout` or, on shutdown, `internal`, each with its `query.end`); a stand-in for the Cosmos gateway that answers with empty pages, `429`, `410` after a split, or not at all (cross-partition `GROUP BY` stays complete, a partition range that is gone fails the query instead of being asked again, and nothing reaches the account after a cancellation); SQL queries aborted before their stream is read (the connection goes back to the pool); and an export that does not keep its batches in memory.

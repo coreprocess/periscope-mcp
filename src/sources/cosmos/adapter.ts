@@ -252,12 +252,16 @@ export class CosmosAdapter implements SourceAdapter {
         return { format: 'ndjson', batches: batches() } satisfies DocumentStream;
     }
 
-    async describe(path: string | undefined, filter: string | undefined): Promise<unknown> {
+    async describe(
+        path: string | undefined,
+        filter: string | undefined,
+        signal: AbortSignal
+    ): Promise<Record<string, unknown>> {
         const client = this.#clientOrThrow;
         const parts = splitPath(path);
         const matches = compileFilter(filter);
         if (parts.length === 0) {
-            const { resources } = await client.databases.readAll().fetchAll();
+            const { resources } = await client.databases.readAll({ abortSignal: signal }).fetchAll();
             return {
                 level: 'databases',
                 defaultDatabase: this.config.database ?? null,
@@ -266,7 +270,7 @@ export class CosmosAdapter implements SourceAdapter {
         }
         const database = client.database(parts[0] as string);
         if (parts.length === 1) {
-            const { resources } = await database.containers.readAll().fetchAll();
+            const { resources } = await database.containers.readAll({ abortSignal: signal }).fetchAll();
             return {
                 level: 'containers',
                 database: parts[0],
@@ -280,10 +284,10 @@ export class CosmosAdapter implements SourceAdapter {
             };
         }
         const container = database.container(parts[1] as string);
-        const { resource } = await container.read();
+        const { resource } = await container.read({ abortSignal: signal });
         if (!resource) throw new PeriscopeError('not_found', `Container '${parts[0]}/${parts[1]}' not found`);
         const sample = await container.items
-            .query(`SELECT TOP ${SAMPLE_SIZE} * FROM c`, { maxItemCount: SAMPLE_SIZE })
+            .query(`SELECT TOP ${SAMPLE_SIZE} * FROM c`, { maxItemCount: SAMPLE_SIZE, abortSignal: signal })
             .fetchNext();
         const inferrer = new SchemaInferrer();
         for (const document of sample.resources) inferrer.observe(document);

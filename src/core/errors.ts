@@ -6,7 +6,6 @@
 export type ErrorCode =
     | 'config_invalid'
     | 'invalid_argument'
-    | 'unknown_source'
     | 'forbidden'
     | 'unauthorized'
     | 'query_rejected'

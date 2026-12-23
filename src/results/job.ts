@@ -1,4 +1,5 @@
 import type { Logger } from 'pino';
+import { unlessAborted } from '../core/abort.ts';
 import { PeriscopeError, toPeriscopeError } from '../core/errors.ts';
 import { toJson } from '../core/values.ts';
 import type {
@@ -59,24 +60,6 @@ export const concludeResult = (manifest: Manifest, state: JobState, error?: Peri
     manifest.error = failure;
     state.error = failure;
 };
-
-/**
- * Settles like `pending`, or rejects with the abort reason as soon as the signal fires. The listener goes with
- * each call: racing against one promise that lives as long as the job would keep every value it ever won
- * against, which for an export is every batch.
- */
-const unlessAborted = <T>(pending: Promise<T>, signal: AbortSignal): Promise<T> =>
-    new Promise<T>((resolve, reject) => {
-        if (signal.aborted) {
-            // what the source answers later has no taker
-            pending.catch(() => undefined);
-            reject(signal.reason);
-            return;
-        }
-        const onAbort = (): void => reject(signal.reason);
-        signal.addEventListener('abort', onAbort, { once: true });
-        pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
-    });
 
 /**
  * Iterates `source` until the signal fires, then throws the abort reason without waiting for the source. The

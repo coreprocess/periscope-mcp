@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { describe, it, mock } from 'node:test';
+import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import type { SourceConfig } from '../../src/config/sources.ts';
 import { parseIsoDuration } from '../../src/core/duration.ts';
 import { summaryOf, toPeriscopeError } from '../../src/core/errors.ts';
@@ -132,14 +132,14 @@ describe('errors for clients', () => {
 });
 
 describe('source registry', () => {
-    /** A source whose first `failures` initializations fail with a multi-line error. */
-    const flakyAdapter = (failures: number): SourceAdapter => {
-        let attempts = 0;
-        return {
+    /** A source whose first `failures` initializations fail with a multi-line error, and how often it was initialized. */
+    const flakySource = (failures: number) => {
+        const attempts = { count: 0 };
+        const adapter: SourceAdapter = {
             config: { name: 'flaky', type: 'redis' } as SourceConfig,
             init: async () => {
-                attempts++;
-                if (attempts > failures) return;
+                attempts.count++;
+                if (attempts.count > failures) return;
                 throw new Error('token request failed\nat credential chain, host internal.example.com');
             },
             info: () => ({ name: 'flaky', type: 'redis' }) as ReturnType<SourceAdapter['info']>,
@@ -150,25 +150,42 @@ describe('source registry', () => {
             },
             close: async () => undefined,
         };
+        const registry = new SourceRegistry([adapter.config], nullLoggers().log, () => adapter);
+        return { adapter, attempts, registry };
     };
+    const unavailable = { code: 'source_error', message: "Source 'flaky' is unavailable: token request failed" };
 
-    it('reports a short reason and retries a failed source once its retry time has come', async () => {
-        mock.timers.enable({ apis: ['Date'] });
-        try {
-            const registry = new SourceRegistry([{ name: 'flaky' } as SourceConfig], nullLoggers().log, () =>
-                flakyAdapter(1)
-            );
-            await registry.initAll();
-            assert.deepEqual(registry.status('flaky'), { available: false, error: 'token request failed' });
-            registry.retryDue();
-            await registry.settle(1000);
-            assert.equal(registry.status('flaky').available, false, 'no retry before the retry time');
-            mock.timers.tick(60_001);
-            registry.retryDue();
-            await registry.settle(1000);
-            assert.deepEqual(registry.status('flaky'), { available: true });
-        } finally {
-            mock.timers.reset();
-        }
+    beforeEach(() => mock.timers.enable({ apis: ['Date'] }));
+    afterEach(() => mock.timers.reset());
+
+    it('fails with a short reason, and initializes a failed source again once its retry time has come', async () => {
+        const { adapter, attempts, registry } = flakySource(1);
+        await registry.initAll();
+        await assert.rejects(registry.get('flaky'), unavailable);
+        mock.timers.tick(59_999);
+        await assert.rejects(registry.get('flaky'), unavailable);
+        assert.equal(attempts.count, 1, 'no retry before the retry time');
+        mock.timers.tick(1);
+        assert.equal(await registry.get('flaky'), adapter);
+        mock.timers.tick(60_000);
+        assert.equal(await registry.get('flaky'), adapter);
+        assert.equal(attempts.count, 2, 'a source that is ready is not initialized again');
+    });
+
+    it('shares one initialization among everyone who waits for a source', async () => {
+        const { attempts, registry } = flakySource(2);
+        const all = () => Promise.allSettled([registry.get('flaky'), registry.initAll(), registry.get('flaky')]);
+        await all();
+        assert.equal(attempts.count, 1);
+        mock.timers.tick(60_000);
+        await all();
+        assert.equal(attempts.count, 2);
+        mock.timers.tick(60_000);
+        await all();
+        assert.equal(attempts.count, 3);
+    });
+
+    it('does not know a source that is not configured', async () => {
+        await assert.rejects(flakySource(0).registry.get('gone'), { code: 'not_found' });
     });
 });

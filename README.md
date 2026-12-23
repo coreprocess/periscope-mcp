@@ -27,9 +27,7 @@ The full design is in [docs/CONCEPT.md](docs/CONCEPT.md).
 
 | Tool | Purpose |
 |---|---|
-| `list_sources` | Sources you may query, with query language, dialect hints, options and limits |
-| `describe` | Metadata, drilled down step by step (schemas → tables → columns, containers → sampled schemas, prefixes, …) |
-| `query` | Starts a query and returns a `resultId` immediately; non-read-only queries are rejected synchronously |
+| `<source>` | One tool per source, named as the source. Without `query` it describes the source: how to query it (query language, dialect hints, options, limits), and its metadata, drilled down step by step with `path` (schemas → tables → columns, containers → sampled schemas, prefixes, …). With `query` it starts a query and returns a `resultId` immediately; non-read-only queries are rejected synchronously |
 | `get_result` | Status, schema, row counts, window limits and one manifest URL for downloads |
 | `read_result` | One window of rows, or (blob, SFTP, KIM and REST results) lines of a text file or an image |
 | `cancel_query` | Stops a running query |
@@ -37,10 +35,11 @@ The full design is in [docs/CONCEPT.md](docs/CONCEPT.md).
 A typical session:
 
 ```text
-list_sources()                                         → appdata (cosmos), erp (oracle), …
-describe("appdata", "main/claims")                     → partition key, inferred schema
-query("appdata", "SELECT * FROM c WHERE c.year = @y",
-      { "@y": 2026 }, { "container": "claims" })       → r_7Hq2kV…
+appdata()                                              → how to query it (cosmos), its databases
+appdata(path: "main/claims")                           → partition key, inferred schema
+appdata(query: "SELECT * FROM c WHERE c.year = @y",
+        params: { "@y": 2026 },
+        options: { "container": "claims" })            → r_7Hq2kV…
 read_result("r_7Hq2kV…", limit: 20)                    → first rows (already while running)
 get_result("r_7Hq2kV…", wait: 10)                      → succeeded, 1.8M rows, 19 files, 412 MB
 ```

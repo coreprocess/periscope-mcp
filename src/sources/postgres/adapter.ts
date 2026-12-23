@@ -13,7 +13,7 @@ import type {
     SourceInfo,
     TabularStream,
 } from '../adapter.ts';
-import { likePattern, parseOptions, remaining, splitPath } from '../common.ts';
+import { likePattern, parseOptions, remaining, SQL_LISTING_LIMIT, splitPath, upTo } from '../common.ts';
 import { ensureParser, isClosedRelation, parseReadOnlyQuery } from './guard.ts';
 import { loadInventory, type PostgresInventory } from './inventory.ts';
 import { type ExtensionTypes, type FieldDescription, mapField, SESSION_SETTINGS, typeParsers } from './types.ts';
@@ -21,8 +21,17 @@ import { type ExtensionTypes, type FieldDescription, mapField, SESSION_SETTINGS,
 const BATCH_ROWS = 5_000;
 const ENTRA_SCOPE = 'https://ossrdbms-aad.database.windows.net/.default';
 const INVENTORY_TTL_MS = 10 * 60_000;
+/** Each query, and each read of metadata, holds one of these connections. */
+const MAX_CONNECTIONS = 10;
+const MAX_SIDE_CONNECTIONS = 2;
+const SIDE_QUERY_TIMEOUT_MS = 15_000;
 /** How long a server may take to answer a cancellation before its connection is closed instead. */
 const CANCEL_GRACE_MS = 5_000;
+/**
+ * A server drops a cancellation that arrives while it waits for the next message of a query, between preparing and
+ * executing it, and then runs the query. So the cancellation is repeated until the query has ended.
+ */
+const CANCEL_REPEAT_MS = 200;
 
 const optionsSchema = z
     .object({
@@ -47,6 +56,12 @@ interface Plan {
 export class PostgresAdapter implements SourceAdapter {
     readonly config: PostgresSourceConfig;
     #pool: pg.Pool | undefined;
+    /**
+     * Connections for the short statements that go with a query and are needed while it holds its own: the names of
+     * its column types, its cancellation. From the same pool they would wait for each other once queries hold all
+     * of its connections.
+     */
+    #sidePool: pg.Pool | undefined;
     #inventory: PostgresInventory | undefined;
     #inventoryAt = 0;
     #extension: ExtensionTypes = { vector: new Set() };
@@ -70,7 +85,7 @@ export class PostgresAdapter implements SourceAdapter {
                   : c.ssl
                     ? { rejectUnauthorized: true }
                     : undefined;
-        this.#pool = new pg.Pool({
+        const connection: pg.PoolConfig = {
             ...(c.url ? { connectionString: c.url } : {}),
             ...(c.host ? { host: c.host } : {}),
             ...(c.port ? { port: c.port } : {}),
@@ -89,11 +104,15 @@ export class PostgresAdapter implements SourceAdapter {
             ...(ssl !== undefined ? { ssl } : {}),
             application_name: 'periscope-mcp',
             options: '-c default_transaction_read_only=on',
-            max: 10,
             idleTimeoutMillis: 60_000,
             connectionTimeoutMillis: 15_000,
-        });
-        this.#pool.on('error', (error) => log.warn({ err: error, source: c.name }, 'postgres pool error'));
+        };
+        const open = (options: pg.PoolConfig): pg.Pool =>
+            new pg.Pool({ ...connection, ...options }).on('error', (error) =>
+                log.warn({ err: error, source: c.name }, 'postgres pool error')
+            );
+        this.#pool = open({ max: MAX_CONNECTIONS });
+        this.#sidePool = open({ max: MAX_SIDE_CONNECTIONS, query_timeout: SIDE_QUERY_TIMEOUT_MS });
         await this.#refreshInventory();
     }
 
@@ -104,9 +123,9 @@ export class PostgresAdapter implements SourceAdapter {
             : SESSION_SETTINGS;
     }
 
-    get #poolOrThrow(): pg.Pool {
-        if (!this.#pool) throw new PeriscopeError('internal', `Source '${this.config.name}' is not initialized`);
-        return this.#pool;
+    #opened(pool: pg.Pool | undefined): pg.Pool {
+        if (!pool) throw new PeriscopeError('internal', `Source '${this.config.name}' is not initialized`);
+        return pool;
     }
 
     /**
@@ -116,7 +135,7 @@ export class PostgresAdapter implements SourceAdapter {
      * returned function takes the listener off again; call it before the client goes back.
      */
     async #checkout(lost?: (error: Error) => void): Promise<{ client: pg.PoolClient; unwatch: () => void }> {
-        const client = await this.#poolOrThrow.connect();
+        const client = await this.#opened(this.#pool).connect();
         const onError = (error: Error): void => {
             this.#log?.warn({ err: error, source: this.config.name }, 'postgres connection error');
             lost?.(error);
@@ -252,25 +271,28 @@ export class PostgresAdapter implements SourceAdapter {
 
     async execute(prepared: PreparedQuery, context: ExecutionContext): Promise<ResultStream> {
         const { sql } = prepared.plan as Plan;
-        const pool = this.#poolOrThrow;
+        const sidePool = this.#opened(this.#sidePool);
         // a connection that is lost leaves the pool at once: nothing can be closed or rolled back on it any more
         const { client, unwatch } = await this.#checkout((error) => giveBack(error));
         const pid = (client as unknown as { processID: number }).processID;
         let cursor: Cursor | undefined;
         let released = false;
+        let ended = false;
         let closing: NodeJS.Timeout | undefined;
+        let repeating: NodeJS.Timeout | undefined;
         const gone = Promise.withResolvers<void>();
         /** Returns the client to the pool, once. */
         const giveBack = (error?: Error | boolean): void => {
             if (released) return;
             released = true;
             clearTimeout(closing);
+            clearTimeout(repeating);
             unwatch();
             client.release(error);
             gone.resolve();
         };
         let cancelling: Promise<unknown> | undefined;
-        const onAbort = (): void => {
+        const cancelStatement = (): void => {
             // With a time limit of its own (pg reads `query_timeout` from the query, its types do not list it):
             // on a server that no longer answers, the cancellation would keep a second connection.
             const cancel: pg.QueryConfig & { query_timeout: number } = {
@@ -278,13 +300,23 @@ export class PostgresAdapter implements SourceAdapter {
                 values: [pid],
                 query_timeout: CANCEL_GRACE_MS,
             };
-            cancelling = pool.query(cancel).catch(() => undefined);
+            cancelling = sidePool
+                .query(cancel)
+                .catch(() => undefined)
+                .then(() => {
+                    if (!ended && !released) repeating = setTimeout(cancelStatement, CANCEL_REPEAT_MS);
+                });
+        };
+        const onAbort = (): void => {
+            cancelStatement();
             // A server that does not answer (a dead network path) would keep the connection, and its place in
             // the pool, for good: the connection is closed then, which ends whatever still waits on it.
             closing = setTimeout(() => giveBack(true), CANCEL_GRACE_MS);
         };
         const cleanup = async (): Promise<void> => {
             context.signal.removeEventListener('abort', onAbort);
+            ended = true;
+            clearTimeout(repeating);
             if (released) return;
             // Closing the cursor waits for the server's answer to the statement that just ended, so it comes
             // first; on a connection that is lost meanwhile it would wait for good.
@@ -360,14 +392,14 @@ export class PostgresAdapter implements SourceAdapter {
     async #typeNames(fields: FieldDescription[]): Promise<Map<number, string>> {
         const oids = [...new Set(fields.map((f) => f.dataTypeID))];
         if (oids.length === 0) return new Map();
-        const result = await this.#poolOrThrow.query<{ oid: number; name: string }>(
+        const result = await this.#opened(this.#sidePool).query<{ oid: number; name: string }>(
             'SELECT oid::int AS oid, format_type(oid, NULL) AS name FROM pg_type WHERE oid = ANY($1::oid[])',
             [oids]
         );
         return new Map(result.rows.map((r) => [r.oid, r.name]));
     }
 
-    async describe(path: string | undefined, filter: string | undefined): Promise<unknown> {
+    async describe(path: string | undefined, filter: string | undefined): Promise<Record<string, unknown>> {
         const parts = splitPath(path);
         const pattern = likePattern(filter);
         return this.#readOnly(async (client) => {
@@ -377,10 +409,11 @@ export class PostgresAdapter implements SourceAdapter {
                      FROM pg_namespace n LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relkind IN ('r','p','v','m','f')
                      WHERE n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema' AND n.nspname ILIKE $1
                        AND has_schema_privilege(n.oid, 'USAGE')
-                     GROUP BY n.oid, n.nspname ORDER BY n.nspname LIMIT 1000`,
+                     GROUP BY n.oid, n.nspname ORDER BY n.nspname LIMIT ${SQL_LISTING_LIMIT + 1}`,
                     [pattern]
                 );
-                return { level: 'schemas', schemas: schemas.rows };
+                const { listed, truncated } = upTo(SQL_LISTING_LIMIT, schemas.rows);
+                return { level: 'schemas', schemas: listed, truncated };
             }
             if (parts.length === 1) {
                 const relations = await client.query(
@@ -391,10 +424,11 @@ export class PostgresAdapter implements SourceAdapter {
                             obj_description(c.oid, 'pg_class') AS comment
                      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
                      WHERE n.nspname = $1 AND c.relkind IN ('r','p','v','m','f') AND c.relname ILIKE $2
-                     ORDER BY c.relname LIMIT 2000`,
+                     ORDER BY c.relname LIMIT ${SQL_LISTING_LIMIT + 1}`,
                     [parts[0], pattern]
                 );
-                return { level: 'relations', schema: parts[0], relations: relations.rows };
+                const { listed, truncated } = upTo(SQL_LISTING_LIMIT, relations.rows);
+                return { level: 'relations', schema: parts[0], relations: listed, truncated };
             }
             const [schema, table] = parts as [string, string];
             const regclass = await client.query<{ oid: number | null }>(
@@ -442,6 +476,6 @@ export class PostgresAdapter implements SourceAdapter {
     }
 
     async close(): Promise<void> {
-        await this.#pool?.end();
+        await Promise.all([this.#pool?.end(), this.#sidePool?.end()]);
     }
 }

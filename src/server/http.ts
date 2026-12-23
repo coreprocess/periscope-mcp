@@ -8,7 +8,7 @@ import { EntraBroker } from '../auth/broker.ts';
 import { authEndpoints, claimsOf, createEntraVerifier, protectedResourceMetadata } from '../auth/entra.ts';
 import type { Config } from '../config/env.ts';
 import type { ToolContext } from '../tools/context.ts';
-import { createMcpServer } from '../tools/tools.ts';
+import { callerOf, createMcpServer } from '../tools/tools.ts';
 import { type DownloadDeps, downloadHandler } from './download.ts';
 
 const MAX_BODY = 1024 * 1024;
@@ -46,7 +46,9 @@ export const createHttpApp = (config: Config, context: ToolContext, downloads: D
 
     if (options.mcp) {
         const mcp = toNodeHandler(
-            createMcpHandler(() => createMcpServer(context), { legacy: 'stateless' }),
+            createMcpHandler(({ authInfo }) => createMcpServer(context, callerOf(context, authInfo)), {
+                legacy: 'stateless',
+            }),
             {
                 maxRequestBodySize: MAX_BODY,
             }

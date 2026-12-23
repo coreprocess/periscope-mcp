@@ -20,7 +20,6 @@ const DESCRIBE_COUNT_LIMIT = 10_000;
 /** …several at a time, for this long in all. */
 const DESCRIBE_COUNT_CONCURRENCY = 8;
 const DESCRIBE_COUNT_BUDGET_MS = 15_000;
-const DESCRIBE_TIMEOUT_MS = 120_000;
 
 export interface FileTreeLimits {
     /** Deepest directory level below the root a query enters. */
@@ -90,11 +89,15 @@ export class FileTree {
     }
 
     /** One level of the tree: its directories with the number of their entries, and its files. */
-    async describe(path: string | undefined, filter: string | undefined): Promise<unknown> {
+    async describe(
+        path: string | undefined,
+        filter: string | undefined,
+        signal: AbortSignal
+    ): Promise<Record<string, unknown>> {
         const directory = (path ?? '').replace(/^\/+|\/+$/g, '').replace(/\/{2,}/g, '/');
         checkTreePath(directory);
         const matches = compileFilter(filter);
-        const lease = await this.#pool.acquire(AbortSignal.timeout(DESCRIBE_TIMEOUT_MS));
+        const lease = await this.#pool.acquire(signal);
         try {
             const real = await directoryOf(lease.session, directory);
             const directories: { name: string; entries: number | null; more?: true }[] = [];

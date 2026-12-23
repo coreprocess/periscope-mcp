@@ -10,7 +10,7 @@ import { Signer } from '../../src/core/signing.ts';
 import { readFileWindow } from '../../src/results/file-window.ts';
 import { decodeFileReference } from '../../src/results/files.ts';
 import { BlobAdapter } from '../../src/sources/blob/adapter.ts';
-import { createResultHarness, type ResultHarness } from '../helpers/results.ts';
+import { createResultHarness, noLimit, type ResultHarness } from '../helpers/results.ts';
 
 const ACCOUNT = 'devstoreaccount1';
 const KEY = 'Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==';
@@ -193,9 +193,9 @@ describe('blob source', () => {
     });
 
     it('describes containers and prefixes', async () => {
-        const top = (await adapter.describe(undefined, undefined)) as { containers: { name: string }[] };
+        const top = (await adapter.describe(undefined, undefined, noLimit)) as { containers: { name: string }[] };
         assert.ok(top.containers.some((c) => c.name === 'docs'));
-        const level = (await adapter.describe('docs/invoices', undefined)) as { prefixes: string[] };
+        const level = (await adapter.describe('docs/invoices', undefined, noLimit)) as { prefixes: string[] };
         assert.deepEqual(level.prefixes.sort(), ['invoices/2025/', 'invoices/2026/']);
     });
 });

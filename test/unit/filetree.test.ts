@@ -14,6 +14,7 @@ import {
     type TreeTarget,
 } from '../../src/sources/filetree/session.ts';
 import { FileTree } from '../../src/sources/filetree/tree.ts';
+import { noLimit } from '../helpers/results.ts';
 
 /** A tree in memory. A string is a file's content, `{ to }` a link (`null`: to somewhere outside the root). */
 type Node = string | { to: string | null } | { denied: true } | { [name: string]: Node };
@@ -273,7 +274,7 @@ describe('file tree', () => {
         );
 
         await assert.rejects(query(tree, 'escape/*'), { code: 'not_found' });
-        await assert.rejects(tree.describe('escape', undefined), { code: 'not_found' });
+        await assert.rejects(tree.describe('escape', undefined, noLimit), { code: 'not_found' });
         assert.deepEqual(await pathsOf(tree, 'alias/*'), ['alias/big.bin']);
         // a followed link is read where it leads, so the session never lists through a link
         assert.ok(!session.listed.includes('alias') && session.listed.includes('outbound'));
@@ -329,7 +330,7 @@ describe('file tree', () => {
 
     it('describes one level with the number of entries of each directory', async () => {
         const tree = treeOf(new MemorySession(exchange()));
-        assert.deepEqual(await tree.describe(undefined, undefined), {
+        assert.deepEqual(await tree.describe(undefined, undefined, noLimit), {
             level: 'directory',
             path: '',
             counts: { directories: 2, files: 1 },
@@ -340,10 +341,13 @@ describe('file tree', () => {
             files: [{ name: 'Aufträge März.csv', kind: 'file', size: 1, modified: '2026-01-02T00:00:00.000Z' }],
             truncated: false,
         });
-        const level = (await tree.describe('/inbound/', 'partner-a')) as { path: string; directories: unknown[] };
+        const level = (await tree.describe('/inbound/', 'partner-a', noLimit)) as {
+            path: string;
+            directories: unknown[];
+        };
         assert.deepEqual([level.path, level.directories], ['inbound', [{ name: 'partner-a', entries: 3 }]]);
-        await assert.rejects(tree.describe('inbound/../..', undefined), { code: 'invalid_argument' });
-        await assert.rejects(tree.describe('outbound/big.bin', undefined), { code: 'not_found' });
+        await assert.rejects(tree.describe('inbound/../..', undefined, noLimit), { code: 'invalid_argument' });
+        await assert.rejects(tree.describe('outbound/big.bin', undefined, noLimit), { code: 'not_found' });
     });
 
     it('reads a file or a part of it, and refuses one that changed since it was listed', async () => {

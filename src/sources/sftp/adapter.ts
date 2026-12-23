@@ -37,7 +37,7 @@ export class SftpAdapter implements SourceAdapter, FileProvider {
         return this;
     }
 
-    /** Connects once, so a wrong host key, sign-in or root shows at start and in `list_sources`. */
+    /** Connects once, so a wrong host key, sign-in or root shows at start and to whoever calls the source. */
     async init(_log: Logger): Promise<void> {
         (await this.#pool.acquire(AbortSignal.timeout(INIT_TIMEOUT_MS))).release();
     }
@@ -53,7 +53,7 @@ export class SftpAdapter implements SourceAdapter, FileProvider {
                 "Examples: 'inbound/partner-a/*.csv', 'outbound/**/*.xml', 'archive/2026-' (everything whose path starts so).",
                 'Rows are files, directories and links: path, name, kind, size, modified. Each file has a `file` path: read text/images with read_result(file=…), download other files.',
                 `A query reads at most ${this.config.maxEntries} directory entries and goes at most ${this.config.maxDepth} levels deep; start from a deep directory rather than from the root.`,
-                'Links are followed only where they lead to something under the root. describe lists one directory level with entry counts.',
+                'Links are followed only where they lead to something under the root. Without a query, this tool lists one directory level with entry counts.',
             ],
             options: {},
             params: 'not used',
@@ -78,8 +78,12 @@ export class SftpAdapter implements SourceAdapter, FileProvider {
         return this.#tree.execute(prepared, context);
     }
 
-    describe(path: string | undefined, filter: string | undefined): Promise<unknown> {
-        return this.#tree.describe(path, filter);
+    describe(
+        path: string | undefined,
+        filter: string | undefined,
+        signal: AbortSignal
+    ): Promise<Record<string, unknown>> {
+        return this.#tree.describe(path, filter, signal);
     }
 
     openFile(reference: FileReference, range?: { offset: number; length: number }): Promise<FileContent> {

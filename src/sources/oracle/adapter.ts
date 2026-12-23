@@ -19,7 +19,7 @@ import type {
     SourceInfo,
     TabularStream,
 } from '../adapter.ts';
-import { likePattern, parseOptions, remaining, splitPath } from '../common.ts';
+import { likePattern, parseOptions, remaining, SQL_LISTING_LIMIT, splitPath, upTo } from '../common.ts';
 import { loadOracleInventory, type OracleInventory } from './inventory.ts';
 import { checkReadOnlyStatement } from './lexer.ts';
 
@@ -367,7 +367,7 @@ export class OracleAdapter implements SourceAdapter {
         }
     }
 
-    async describe(path: string | undefined, filter: string | undefined): Promise<unknown> {
+    async describe(path: string | undefined, filter: string | undefined): Promise<Record<string, unknown>> {
         const parts = splitPath(path).map((p) => (p === p.toLowerCase() ? p.toUpperCase() : p));
         const pattern = likePattern(filter);
         return this.#readOnly(async (connection) => {
@@ -400,10 +400,11 @@ export class OracleAdapter implements SourceAdapter {
                      LEFT JOIN all_tab_comments c ON c.owner = o.owner AND c.table_name = o.object_name
                      WHERE o.owner = :owner AND o.object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW')
                        AND UPPER(o.object_name) LIKE UPPER(:pattern) ESCAPE '\\'
-                     ORDER BY o.object_name FETCH FIRST 2000 ROWS ONLY`,
+                     ORDER BY o.object_name FETCH FIRST ${SQL_LISTING_LIMIT + 1} ROWS ONLY`,
                     { owner: parts[0] as string, pattern }
                 );
-                return { level: 'objects', owner: parts[0], objects };
+                const { listed, truncated } = upTo(SQL_LISTING_LIMIT, objects);
+                return { level: 'objects', owner: parts[0], objects: listed, truncated };
             }
             const [owner, table] = parts as [string, string];
             const columns = await query(
