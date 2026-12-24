@@ -19,7 +19,7 @@ Periscope is an MCP server that gives AI agents **strictly read-only** query acc
 
 Agents get the full read capability of each source. Writes cannot get through: on the API-based sources and on SFTP servers, write operations are never offered and are blocked on the wire; on the query-language sources they are filtered at several independent layers; for HTTP APIs, only the requests the operator declares as reads are sent. The guarantee holds even when the configured credential could write.
 
-A query never returns data inline. It produces a **result** that the agent either pages through in small windows (`read_result`) or downloads over HTTP and processes with its own tools (`curl`, DuckDB, `jq`, pandas). The flow is the same for five rows or fifty million.
+A query never returns data inline. It produces a **result** that the agent either pages through in small windows (`read_result`) or exports as files (`export_result`) and processes with its own tools (DuckDB, `jq`, pandas). Files go to an artifact in Lighttable, a service that keeps files for agents and people, or, when Periscope runs locally, to a directory of the computer. The flow is the same for five rows or fifty million.
 
 The full design is in [docs/CONCEPT.md](docs/CONCEPT.md).
 
@@ -28,9 +28,10 @@ The full design is in [docs/CONCEPT.md](docs/CONCEPT.md).
 | Tool | Purpose |
 |---|---|
 | `<source>` | One tool per source, named as the source. Without `query` it describes the source: how to query it (query language, dialect hints, options, limits), and its metadata, drilled down step by step with `path` (schemas → tables → columns, containers → sampled schemas, prefixes, …). With `query` it starts a query and returns a `resultId` immediately; non-read-only queries are rejected synchronously |
-| `get_result` | Status, schema, row counts, window limits and one manifest URL for downloads |
+| `get_result` | Status, schema, row counts, window limits, size, and the state of the result's exports |
 | `read_result` | One window of rows, or (blob, SFTP, KIM and REST results) lines of a text file or an image |
-| `cancel_query` | Stops a running query |
+| `export_result` | Writes the whole result as files, exactly as stored and with a manifest, or named original files of the source: to a Lighttable artifact by its upload link (`link`), or locally to a directory (`directory`). Long exports go on in the background |
+| `cancel_query` | Stops a running query, or the running exports of a result |
 
 A typical session:
 
@@ -41,12 +42,14 @@ appdata(query: "SELECT * FROM c WHERE c.year = @y",
         params: { "@y": 2026 },
         options: { "container": "claims" })            → r_7Hq2kV…
 read_result("r_7Hq2kV…", limit: 20)                    → first rows (already while running)
-get_result("r_7Hq2kV…", wait: 10)                      → succeeded, 1.8M rows, 19 files, 412 MB
+get_result("r_7Hq2kV…", wait: 10)                      → succeeded, 1.8M rows, 25 files, 412 MB
+export_result("r_7Hq2kV…",
+        link: "https://lighttable.example.com/l/…")    → running: 3 of 26 files; get_result tells when it is done
 ```
 
+The agent gets the upload link from Lighttable, where it creates the artifact, and reads the files there or in its sandbox:
+
 ```bash
-M="<download.manifestUrl>"; B="${M%/manifest.json}"
-curl -fsS "$M" | jq -r '.files[].path' | xargs -P4 -I{} curl -fsS --create-dirs -o {} "$B/{}"
 duckdb -c "SELECT status, count(*) FROM read_json('part-*.ndjson.gz') GROUP BY 1"
 ```
 
@@ -66,14 +69,14 @@ Register it with Claude Code:
 claude mcp add periscope -- node /path/to/periscope-mcp/src/index.ts --env-file /path/to/.env.periscope
 ```
 
-In stdio mode, results are stored in `./.periscope/results` and download URLs point to a small HTTP endpoint on `127.0.0.1` that the server starts alongside.
+In stdio mode, results are stored in `./.periscope/results`, and `export_result` writes to a directory you or the agent name; it has to be new or empty. Periscope opens no port.
 
-With Docker (the published image runs the HTTP transport by default):
+With Docker (the published image runs the HTTP transport by default). Exports land in the container, so mount the directory they go to, writable for the user with ID 1000:
 
 ```bash
 docker run -i --rm --env-file .env.periscope \
-  -e PERISCOPE_TRANSPORT=stdio -e PERISCOPE_HOST=0.0.0.0 -e PERISCOPE_PORT=8765 \
-  -e PERISCOPE_PUBLIC_URL=http://127.0.0.1:8765 -p 127.0.0.1:8765:8765 \
+  -e PERISCOPE_TRANSPORT=stdio -e PERISCOPE_RESULTS_DIR=/tmp/results \
+  -v "$PWD/exports:/exports" \
   ghcr.io/coreprocess/periscope-mcp:0.1.0
 ```
 
@@ -102,7 +105,7 @@ The full reference is in [docs/configuration.md](docs/configuration.md).
 | Source | Layers |
 |---|---|
 | Cosmos DB | Only read/query operations implemented; HTTP guard on the SDK lets only `GET`/`HEAD` and query `POST`s through |
-| Blob Storage | Only list/read operations implemented; pipeline guard lets only `GET`/`HEAD` through; downloads pinned to ETag/version/snapshot |
+| Blob Storage | Only list/read operations implemented; pipeline guard lets only `GET`/`HEAD` through; contents read pinned to ETag/version/snapshot |
 | Log Analytics | Query API only (it has no write operations); control commands rejected |
 | Resource Graph | Query API only (it has no write operations); its Resource Manager token is sent to that one endpoint only |
 | PostgreSQL | `READ ONLY` transaction, always rolled back; syntax-tree guard with the Postgres parser (single `SELECT`, no locking, no data-modifying CTEs); side-effect function denylist; inventory that parses view definitions and switches to strict mode when `dblink`-style functions are reachable. System relations are open by a reviewed list: those with credentials (user mappings, password hashes, settings) are closed, whatever the role may read |

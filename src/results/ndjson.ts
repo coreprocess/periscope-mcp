@@ -14,6 +14,9 @@ export interface PartResult {
     bytes: number;
     sha256: string;
     rowCount: number;
+}
+
+export interface NdjsonPartResult extends PartResult {
     blocks: BlockIndex['blocks'];
 }
 
@@ -62,7 +65,7 @@ export class NdjsonPartWriter {
         await this.#out.write(compressed);
     }
 
-    async finish(): Promise<PartResult> {
+    async finish(): Promise<NdjsonPartResult> {
         await this.#flushBlock();
         await this.#out.finish('application/gzip');
         return { bytes: this.#bytes, sha256: this.#hash.digest('hex'), rowCount: this.#rows, blocks: this.#blocks };

@@ -60,10 +60,10 @@ describe('the tool of a source', () => {
             {
                 config: loadConfig({ PERISCOPE_PORT: '0' }),
                 service: harness.service,
+                exports: harness.exports,
                 registry,
                 signer: harness.signer,
                 loggers,
-                publicUrl: () => '',
             },
             LOCAL_CALLER
         );

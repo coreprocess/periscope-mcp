@@ -35,15 +35,11 @@ describe('http app without authorization (localhost)', () => {
             PERISCOPE_RESULTS_STORE: 'filesystem',
         });
         const loggers = nullLoggers();
-        const signer = new Signer(config.download.signingKey);
+        const signer = new Signer(config.signingKey);
         const registry = new SourceRegistry([], loggers.log);
-        const context = { config, service: harness.service, registry, signer, loggers, publicUrl: () => '' };
-        const app = createHttpApp(
-            config,
-            context,
-            { store: harness.service.store, signer, registry, loggers },
-            { mcp: true }
-        );
+        const { service, exports } = harness;
+        const context = { config, service, exports, registry, signer, loggers };
+        const app = createHttpApp(config, context);
         server = app.listen(0, '127.0.0.1');
         await new Promise((resolve) => server.once('listening', resolve));
         port = (server.address() as AddressInfo).port;

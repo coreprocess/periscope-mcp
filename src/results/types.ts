@@ -1,6 +1,6 @@
 /**
- * Types of the result model (concept §6). `Manifest` and `BlockIndex` are public,
- * versioned contracts served to clients; `JobState` is internal and never served.
+ * Types of the result model (concept §6), as they are stored. All of them are internal; an export describes a result
+ * in a manifest of its own (`src/exports/files.ts`).
  */
 
 export type ResultFormat = 'parquet' | 'ndjson';
@@ -40,7 +40,8 @@ export interface PartInfo {
     rowCount: number;
     bytes: number;
     sha256: string;
-    index: string;
+    /** Where the block index of an NDJSON part is. A Parquet part has its index in its footer. */
+    index?: string;
 }
 
 export interface ResultError {
@@ -85,13 +86,7 @@ export interface JobState {
     error?: ResultError;
 }
 
-export type BlockUnit = 'gzip-member' | 'row-group' | 'lines';
-
-export interface ColumnStats {
-    min?: unknown;
-    max?: unknown;
-    nullCount?: number;
-}
+export type BlockUnit = 'gzip-member' | 'lines';
 
 export interface BlockIndex {
     version: 1;
@@ -101,7 +96,6 @@ export interface BlockIndex {
         | ['rowStart', 'rowCount', 'byteOffset', 'byteLength']
         | ['lineStart', 'lineCount', 'byteOffset', 'byteLength'];
     blocks: [number, number, number, number][];
-    stats?: Record<string, ColumnStats>;
 }
 
 export const MANIFEST_PATH = 'manifest.json';

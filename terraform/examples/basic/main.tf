@@ -68,6 +68,8 @@ module "periscope" {
     { resource_group_name = var.resource_group_name, account_name = var.cosmos_account_name },
   ]
   readers = [var.reader_group_object_id]
+
+  artifact_hosts = ["https://lighttable.example.com"]
 }
 
 output "mcp_url" { value = module.periscope.mcp_url }

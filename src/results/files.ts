@@ -7,9 +7,8 @@ import type { FileReference } from '../sources/adapter.ts';
  *     files/<mac>/<pin>/<container>/<blob name segments…>
  *
  * where `pin` is `e~<etag>`, `v~<versionId>`, `s~<snapshot>` or `z~<size>` (a linked
- * file whose size the source announced) and `mac` binds the reference to one result. A
- * download token for a result therefore only reaches the blobs that are actually in its
- * listing.
+ * file whose size the source announced) and `mac` binds the reference to one result. Whoever
+ * may use a result therefore only reaches the blobs that are actually in its listing.
  */
 
 const pinOf = (reference: FileReference): string => {

@@ -1,14 +1,12 @@
 import { createHash } from 'node:crypto';
 import { parentPort } from 'node:worker_threads';
 import { constants, zstdCompressSync } from 'node:zlib';
-import type { ColumnChunk, SchemaElement } from 'hyparquet';
+import type { SchemaElement } from 'hyparquet';
 import { ByteWriter, ParquetWriter } from 'hyparquet-writer';
 import { AzureBlobResultStore } from '../store/azureblob.ts';
 import { FilesystemResultStore } from '../store/filesystem.ts';
 import type { AppendWriter, ResultStore } from '../store/store.ts';
-import type { BlockIndex, ColumnStats } from '../types.ts';
 import { fileSchema, type ParquetColumn } from './columns.ts';
-import { formatDecimal } from './decimal.ts';
 import {
     type FromWorker,
     PAGE_SIZE,
@@ -74,40 +72,6 @@ class StoreByteWriter extends ByteWriter {
 const openStore = (descriptor: StoreDescriptor): ResultStore =>
     descriptor.kind === 'filesystem' ? new FilesystemResultStore(descriptor.dir) : new AzureBlobResultStore(descriptor);
 
-const daysToIso = (days: number): string => new Date(days * 86_400_000).toISOString().slice(0, 10);
-export const microsToIso = (micros: bigint): string => {
-    const millis = micros / 1000n;
-    const rest = Number(((micros % 1000n) + 1000n) % 1000n);
-    const iso = new Date(Number(millis - (micros < 0n && rest > 0 ? 1n : 0n))).toISOString();
-    return `${iso.slice(0, 23)}${String(rest).padStart(3, '0')}Z`;
-};
-
-/** Converts a raw statistics value into a JSON-friendly value for the index. */
-const statValue = (column: ParquetColumn, value: unknown): unknown => {
-    if (value === undefined || value === null) return undefined;
-    switch (column.kind) {
-        case 'int32':
-        case 'double':
-            return typeof value === 'number' ? value : Number(value);
-        case 'int64':
-            return typeof value === 'bigint' ? value.toString() : value;
-        case 'decimal':
-            return formatDecimal(BigInt(value as number | bigint), column.scale ?? 0);
-        case 'date':
-            return daysToIso(Number(value));
-        case 'timestamp':
-            return microsToIso(BigInt(value as bigint));
-        case 'string':
-            return typeof value === 'string' ? value.slice(0, 64) : undefined;
-        case 'boolean':
-            return value;
-        default:
-            return undefined;
-    }
-};
-
-const less = (a: unknown, b: unknown): boolean => (a as number) < (b as number);
-
 let writer: ParquetWriter | undefined;
 let sink: StoreByteWriter | undefined;
 let output: AppendWriter | undefined;
@@ -138,51 +102,6 @@ const toCell = (column: ParquetColumn, value: unknown): unknown => {
     if (value === null || value === undefined) return null;
     if (column.kind === 'json') return encoder.encode(value as string);
     return value;
-};
-
-const buildIndex = (): { blocks: BlockIndex['blocks']; stats: Record<string, ColumnStats> } => {
-    const blocks: BlockIndex['blocks'] = [];
-    const stats: Record<string, ColumnStats> = {};
-    let rowStart = 0;
-    for (const group of writer?.row_groups ?? []) {
-        const chunks = group.columns as ColumnChunk[];
-        let byteOffset = Number.MAX_SAFE_INTEGER;
-        for (const chunk of chunks) {
-            const meta = chunk.meta_data;
-            if (!meta) continue;
-            const start = Number(meta.dictionary_page_offset ?? meta.data_page_offset);
-            byteOffset = Math.min(byteOffset, start);
-        }
-        const rowCount = Number(group.num_rows);
-        blocks.push([rowStart, rowCount, byteOffset, Number(group.total_compressed_size ?? 0n)]);
-        rowStart += rowCount;
-
-        for (const chunk of chunks) {
-            const path = chunk.meta_data?.path_in_schema ?? [];
-            const column = columns.find((c) => c.name === path[0]);
-            if (!column || column.kind === 'list' || column.kind === 'json' || column.kind === 'binary') continue;
-            const s = chunk.meta_data?.statistics;
-            if (!s) continue;
-            const entry = (stats[column.name] ??= { nullCount: 0 });
-            entry.nullCount = (entry.nullCount ?? 0) + Number(s.null_count ?? 0n);
-            const min = s.min_value ?? s.min;
-            const max = s.max_value ?? s.max;
-            if (min !== undefined && min !== null && (entry.min === undefined || less(min, entry.min))) entry.min = min;
-            if (max !== undefined && max !== null && (entry.max === undefined || less(entry.max, max))) entry.max = max;
-        }
-    }
-    for (const column of columns) {
-        const entry = stats[column.name];
-        if (!entry) continue;
-        const min = statValue(column, entry.min);
-        const max = statValue(column, entry.max);
-        stats[column.name] = {
-            ...(min !== undefined ? { min } : {}),
-            ...(max !== undefined ? { max } : {}),
-            nullCount: entry.nullCount ?? 0,
-        };
-    }
-    return { blocks, stats };
 };
 
 const handle = async (message: ToWorker): Promise<void> => {
@@ -229,8 +148,7 @@ const handle = async (message: ToWorker): Promise<void> => {
                 position += column.elements.length;
             }
             await writer.finish();
-            const { blocks, stats } = buildIndex();
-            post({ type: 'done', bytes: sink.offset, sha256: sink.digest(), rowCount: totalRows, blocks, stats });
+            post({ type: 'done', bytes: sink.offset, sha256: sink.digest(), rowCount: totalRows });
             return;
         }
         case 'abort':

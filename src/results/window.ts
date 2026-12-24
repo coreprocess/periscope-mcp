@@ -76,7 +76,7 @@ export const readWindow = async (
         if (manifest.format === 'parquet') {
             raw = (await readParquetRows(store, path, start, count, columns)).rows;
         } else {
-            const index = await loadIndex(store, `${manifest.resultId}/${part.index}`);
+            const index = part.index && (await loadIndex(store, `${manifest.resultId}/${part.index}`));
             if (!index) throw new Error(`Missing index for ${part.path}`);
             const documents = await readNdjsonRows(store, path, index, start, count);
             raw = documents.map((document) => columns.map((name) => getPath(document, name) ?? null));

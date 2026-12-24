@@ -43,8 +43,8 @@ The guarantee is the product. It must hold even when the configured credential c
 - Sources are only read. A source adapter implements `describe`, `validate` and `execute`
   (streaming) and nothing else; never add a code path that writes to, creates, deletes, locks
   or reconfigures anything in a source.
-- Periscope writes only to its own result store, through `src/results/store/`. Source adapters
-  never import the result store writers.
+- Periscope writes to its own result store, through `src/results/store/`, and an export to the one
+  target its caller named, through `src/artifacts/`. Source adapters import neither.
 - Every guard fails closed: whatever it does not fully understand, it rejects.
 - A change to a guard — the Postgres syntax-tree guard and inventory, the Oracle lexer and
   inventory, the SQL Server lexer and inventory, the MySQL lexer, function list and inventory, the KIM query check and wire allowlist, the Redis allowlist and wire guard, the Cosmos and Blob wire guards, the Log
@@ -59,9 +59,13 @@ The guarantee is the product. It must hold even when the configured credential c
   and a pnpm override (`package.json`) sets it to the version Periscope reads with. When either is bumped,
   check that the parts the writer loads (`constants.js`, `schema.js`, `bloom.js`) did not change between the
   two versions and that a written part has the same bytes as before.
-- Downloads are served by Periscope only, exactly as stored: never hand out storage account
-  URLs or SAS tokens, never compress in transit, never serve internal files (`state.json`,
-  `cancel.json`).
+- Results leave Periscope as files only through `export_result`: to an artifact on one of the
+  configured hosts (`PERISCOPE_ARTIFACT_HOSTS`), or to a local directory when it was started
+  locally (stdio). Parts go out exactly as stored, internal files (`state.json`, `cancel.json`,
+  `index/`, `exports/`) never. Never serve downloads, and never hand out storage account URLs or
+  SAS tokens.
+- The link of an artifact is a secret: never log, store or show it or its token, in no error
+  either. Requests to an artifact host follow no redirects.
 
 ## Cancellation
 

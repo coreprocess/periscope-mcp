@@ -1,6 +1,6 @@
 /**
  * Value handling for JSON output: safe serialization (bigint, binary) and the
- * truncation applied to `read_result` windows. Downloads always keep full values.
+ * truncation applied to `read_result` windows. Exports always keep full values.
  */
 
 /** JSON.stringify replacer: bigint as number when safe, otherwise string; binary as base64. */

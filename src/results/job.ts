@@ -10,14 +10,13 @@ import type {
     TabularStream,
 } from '../sources/adapter.ts';
 import { SchemaInferrer } from './infer.ts';
-import { NdjsonPartWriter, type PartResult } from './ndjson.ts';
+import { type NdjsonPartResult, NdjsonPartWriter, type PartResult } from './ndjson.ts';
 import type { StoreDescriptor } from './parquet/protocol.ts';
-import { ParquetPartWriter } from './parquet/sink.ts';
+import { ParquetPartWriter, sliceRows } from './parquet/sink.ts';
 import { putJson, type ResultStore } from './store/store.ts';
 import {
     type BlockIndex,
     type ColumnInfo,
-    type ColumnStats,
     type JobState,
     MANIFEST_PATH,
     type Manifest,
@@ -31,11 +30,14 @@ import {
 export const FIRST_PART_ROWS = 5_000;
 export const FIRST_PART_MS = 5_000;
 export const HEARTBEAT_MS = 5_000;
+/** A row of this size begins a new part if it could take the open one beyond its target size. */
+const LARGE_ROW_BYTES = 4 * 1024 * 1024;
 
 interface PartWriter {
     readonly rowCount: number;
     readonly bytes: number;
-    finish(): Promise<PartResult & { stats?: Record<string, ColumnStats> }>;
+    /** Block positions come with a format that has no index of its own. */
+    finish(): Promise<PartResult & Partial<NdjsonPartResult>>;
     abort(): Promise<void>;
 }
 
@@ -119,7 +121,7 @@ export class Job {
 
     /**
      * The manifest and state as last written to the store. Callers see only this, so a
-     * status never runs ahead of the manifest that downloads and other replicas read.
+     * status never runs ahead of the manifest that exports and other replicas read.
      */
     get stored(): { manifest: Manifest; state: JobState } | undefined {
         return this.#stored;
@@ -230,42 +232,50 @@ export class Job {
 
     async #consume(stream: ResultStream): Promise<void> {
         const firstPartStarted = Date.now();
-        const needsRollover = (w: PartWriter): boolean => {
-            if (this.manifest.files.length === 0) {
-                return (
-                    w.rowCount >= FIRST_PART_ROWS || (w.rowCount > 0 && Date.now() - firstPartStarted >= FIRST_PART_MS)
-                );
-            }
-            return w.bytes >= this.#options.partBytes;
+        const isFull = (w: PartWriter): boolean => w.bytes >= this.#options.partBytes;
+        const isTooFullFor =
+            (bytes: number) =>
+            (w: PartWriter): boolean =>
+                bytes >= LARGE_ROW_BYTES && w.rowCount > 0 && w.bytes + bytes > this.#options.partBytes;
+        const isFirstDue = (w: PartWriter): boolean =>
+            this.manifest.files.length === 0 &&
+            (w.rowCount >= FIRST_PART_ROWS || (w.rowCount > 0 && Date.now() - firstPartStarted >= FIRST_PART_MS));
+        const closeIf = async (isDue: (w: PartWriter) => boolean): Promise<void> => {
+            const writer = this.#writer;
+            if (!writer || !isDue(writer)) return;
+            this.#writer = undefined;
+            await this.#closePart(writer, stream);
         };
+        // a part that is full closes within a batch, which may be large; the first one closes early between batches
         if (stream.format === 'parquet') {
             this.manifest.schema = { columns: stream.columns.map((c) => c.info) };
             for await (const batch of untilAborted(stream.batches, this.#controller.signal)) {
-                this.#throwIfAborted();
-                const writer = (this.#writer as ParquetPartWriter | undefined) ?? (await this.#openParquet(stream));
-                this.#writer = writer;
-                await writer.add(batch);
-                this.#progress(writer, batch.length);
-                if (needsRollover(writer)) {
-                    this.#writer = undefined;
-                    await this.#closePart(writer, stream);
+                for (const slice of sliceRows(batch)) {
+                    this.#throwIfAborted();
+                    await closeIf(isTooFullFor(slice.estimatedBytes));
+                    const writer = (this.#writer as ParquetPartWriter | undefined) ?? (await this.#openParquet(stream));
+                    this.#writer = writer;
+                    await writer.add(slice);
+                    this.#progress(writer, slice.rows.length);
+                    await closeIf(isFull);
                 }
+                await closeIf(isFirstDue);
             }
         } else {
             this.#inferrer = new SchemaInferrer();
             for await (const batch of untilAborted(stream.batches, this.#controller.signal)) {
                 this.#throwIfAborted();
-                const writer = (this.#writer as NdjsonPartWriter | undefined) ?? this.#openNdjson();
-                this.#writer = writer;
                 for (const document of batch) {
+                    const line = toJson(document);
+                    await closeIf(isTooFullFor(Buffer.byteLength(line)));
+                    const writer = (this.#writer as NdjsonPartWriter | undefined) ?? this.#openNdjson();
+                    this.#writer = writer;
                     this.#inferrer.observe(document);
-                    await writer.add(toJson(document));
+                    await writer.add(line);
+                    this.#progress(writer, 1);
+                    await closeIf(isFull);
                 }
-                this.#progress(writer, batch.length);
-                if (needsRollover(writer)) {
-                    this.#writer = undefined;
-                    await this.#closePart(writer, stream);
-                }
+                await closeIf(isFirstDue);
             }
         }
     }
@@ -296,16 +306,17 @@ export class Job {
         const number = this.manifest.files.length;
         const result = await writer.finish();
         const file = partPath(number, stream.format);
-        const indexPath = partIndexPath(number);
-        const index: BlockIndex = {
-            version: 1,
-            file,
-            unit: stream.format === 'parquet' ? 'row-group' : 'gzip-member',
-            columns: ['rowStart', 'rowCount', 'byteOffset', 'byteLength'],
-            blocks: result.blocks,
-            ...(result.stats ? { stats: result.stats } : {}),
-        };
-        await putJson(this.#options.store, `${this.manifest.resultId}/${indexPath}`, index);
+        const indexPath = result.blocks && partIndexPath(number);
+        if (indexPath && result.blocks) {
+            const index: BlockIndex = {
+                version: 1,
+                file,
+                unit: 'gzip-member',
+                columns: ['rowStart', 'rowCount', 'byteOffset', 'byteLength'],
+                blocks: result.blocks,
+            };
+            await putJson(this.#options.store, `${this.manifest.resultId}/${indexPath}`, index);
+        }
         const rowStart = this.manifest.files.reduce((sum, part) => sum + part.rowCount, 0);
         const part: PartInfo = {
             path: file,
@@ -313,7 +324,7 @@ export class Job {
             rowCount: result.rowCount,
             bytes: result.bytes,
             sha256: result.sha256,
-            index: indexPath,
+            ...(indexPath ? { index: indexPath } : {}),
         };
         this.manifest.files.push(part);
         this.manifest.bytes += result.bytes;

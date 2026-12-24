@@ -7,9 +7,9 @@ All configuration comes from environment variables. For local use, `--env-file <
 | Variable | Default | Description |
 |---|---|---|
 | `PERISCOPE_TRANSPORT` | `stdio` | `stdio` (local MCP over stdin/stdout) or `http` (Streamable HTTP for deployments) |
-| `PERISCOPE_HOST` | `0.0.0.0` (http), `127.0.0.1` (stdio) | Bind address of the HTTP listener |
-| `PERISCOPE_PORT` | `8080` (http), random (stdio) | HTTP port. In stdio mode the listener only serves downloads. |
-| `PERISCOPE_PUBLIC_URL` | derived from host and port | Public base URL, e.g. `https://periscope.example.com`. The MCP endpoint is `<base>/mcp`, downloads are `<base>/r/…`. Required for http with Entra auth. |
+| `PERISCOPE_HOST` | `0.0.0.0` | Bind address of the HTTP listener (`http` only; `stdio` opens no port) |
+| `PERISCOPE_PORT` | `8080` | HTTP port (`http` only) |
+| `PERISCOPE_PUBLIC_URL` | derived from host and port | Public base URL, e.g. `https://periscope.example.com`; the MCP endpoint is `<base>/mcp`. The sign-in is built on it (the resource clients ask a token for, the OAuth endpoints and the callback of `entra-broker`), so it is required for http with Entra auth. With `PERISCOPE_AUTH=none` its host is allowed besides localhost. No effect in `stdio` |
 | `PERISCOPE_AUTH` | `entra` (http), `none` (stdio) | `entra`: Entra issues the tokens (needs the host on a verified domain). `entra-broker`: Periscope is the authorization server and signs users in at Entra (any host). `none` is only allowed with stdio or a localhost bind, and then rejects requests whose Host or Origin is not localhost or the public URL's host (DNS rebinding) |
 | `PERISCOPE_AUTH_TENANT_ID` | | Entra tenant ID (required for `entra` and `entra-broker`) |
 | `PERISCOPE_AUTH_CLIENT_ID` | | Client ID of the Periscope app registration: the expected token audience (`entra`) or the client Periscope signs in as (`entra-broker`) |
@@ -19,7 +19,7 @@ All configuration comes from environment variables. For local use, `--env-file <
 | `PERISCOPE_AUTH_REDIRECT_URIS` | `https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback` | `entra-broker`: HTTPS redirect URIs MCP clients may register; loopback (`http://localhost`, `127.0.0.1`, `[::1]`, any port) is always allowed |
 | `PERISCOPE_AUTH_ACCESS_TOKEN_TTL` | `PT1H` | `entra-broker`: access token lifetime; roles are re-read from Entra at every refresh |
 | `PERISCOPE_AUTH_SESSION_TTL` | `P30D` | `entra-broker`: refresh token lifetime, after which users sign in again |
-| `PERISCOPE_AUTH_REQUIRED_ROLE` | `Periscope.Reader` | The app role every caller needs. It opens the server and every source that names no `ROLES` of its own, including downloads |
+| `PERISCOPE_AUTH_REQUIRED_ROLE` | `Periscope.Reader` | The app role every caller needs. It opens the server and every source that names no `ROLES` of its own, with its results |
 | `PERISCOPE_AUTH_SCOPE` | `Periscope.Access` | `entra`: name of the delegated scope; clients request `<public url>/mcp/<scope>`. Applications that sign in without a user need only the app role |
 | `PERISCOPE_AUTH_ISSUER` | `https://login.microsoftonline.com/<tenant>/v2.0` | Entra issuer; `entra-broker` reads its endpoints from the issuer's discovery document (override for sovereign clouds or tests) |
 | `PERISCOPE_AUTH_JWKS_URI` | `https://login.microsoftonline.com/<tenant>/discovery/v2.0/keys` | Signing keys (override for sovereign clouds or tests) |
@@ -30,13 +30,13 @@ All configuration comes from environment variables. For local use, `--env-file <
 | `PERISCOPE_RESULTS_CONTAINER` | `results` | Result store container; the deployment creates it, Periscope does not |
 | `PERISCOPE_RESULTS_DIR` | `./.periscope/results` | Result store directory for `filesystem` |
 | `PERISCOPE_RESULTS_RETENTION` | `PT24H` | How long results are kept (ISO 8601 duration) |
-| `PERISCOPE_RESULTS_PART_BYTES` | `104857600` | Target stored size of one result part; the first part closes early |
-| `PERISCOPE_DOWNLOAD_URL_TTL` | `PT1H` | Lifetime of signed download URLs |
-| `PERISCOPE_DOWNLOAD_SIGNING_KEY` | random per process | HMAC key (≥ 32 bytes) for download URLs and blob references, and for the OAuth tokens of `entra-broker`. Required when replicas share an Azure result store and for `entra-broker`. Rotating it revokes all URLs and signs everybody out. |
+| `PERISCOPE_RESULTS_PART_BYTES` | `16777216` | Target stored size of one result part; the first part closes early. With the default no part exceeds 30 MB, unless a single row does |
+| `PERISCOPE_SIGNING_KEY` | random per process | Secret (≥ 32 bytes) from which the keys for the `file` references of rows and for the OAuth tokens of `entra-broker` are derived. Required when replicas share an Azure result store and for `entra-broker`. Rotating it makes the `file` references of existing results invalid and signs everybody out |
+| `PERISCOPE_ARTIFACT_HOSTS` | none | The Lighttable hosts `export_result` may write to, comma-separated, see [Exports](#exports). Without it there is no export over http |
 | `PERISCOPE_READ_MAX_ROWS` | `500` | Maximum rows per `read_result` window |
 | `PERISCOPE_READ_MAX_BYTES` | `65536` | Maximum response size per window |
-| `PERISCOPE_READ_MAX_VALUE_CHARS` | `2000` | Longer values are truncated in windows (never in downloads) |
-| `PERISCOPE_MAX_CONCURRENT_QUERIES` | `4` | Running queries per user and replica; an application that signs in as itself counts as one user |
+| `PERISCOPE_READ_MAX_VALUE_CHARS` | `2000` | Longer values are truncated in windows (never in exports) |
+| `PERISCOPE_MAX_CONCURRENT_QUERIES` | `4` | Running queries per user and replica, and as many running exports besides; an application that signs in as itself counts as one user |
 | `PERISCOPE_MAX_QUERY_DURATION` | `PT15M` | Default maximum query duration for sources |
 | `PERISCOPE_MAX_RESULT_BYTES` | `10737418240` | Default maximum stored result size for sources |
 | `PERISCOPE_AUDIT_LOG` | `stdout` (http), `stderr` (stdio) | `stdout`, `stderr` or a file path (JSON lines) |
@@ -45,6 +45,31 @@ All configuration comes from environment variables. For local use, `--env-file <
 | `PERISCOPE_EXTRA_CA_CERTS` | | PEM certificates trusted in addition to Node's bundled CAs, for every TLS connection: sources behind an internal CA (an on-premises API, a database with TLS) |
 | `AZURE_CLIENT_ID` | | Client ID of a user-assigned managed identity for `DefaultAzureCredential` |
 | `PERISCOPE_VERSION` | set by the image build | Version reported by `--version` and to MCP clients; the release pipeline sets it from the tag |
+
+## Exports
+
+`export_result` writes a result as files to an artifact in Lighttable. The agent creates the artifact there and passes
+its upload link; Periscope writes through that link and needs no account at Lighttable. `PERISCOPE_ARTIFACT_HOSTS`
+names the hosts whose links Periscope accepts:
+
+```bash
+PERISCOPE_ARTIFACT_HOSTS=https://lighttable.example.com
+# reached under another address inside the network, and a second host:
+PERISCOPE_ARTIFACT_HOSTS=https://lighttable.example.com=http://lighttable.internal:8080, https://files.example.com
+```
+
+- An entry is the address people and agents use, as scheme, host and, if it is not the default, port. A link is
+  accepted only if all three are the same. The address has to be `https`; `http` is only for `localhost` and loopback
+  addresses.
+- `=` adds the address Periscope calls instead, where Lighttable is reached inside the network. It may be `http`.
+- An entry with anything else (a path, credentials, the same host twice) keeps Periscope from starting.
+- Periscope follows no redirect of an artifact host, and never logs or stores a link.
+- The limits for one artifact (files, size of a file, total size) are Lighttable's. Periscope asks for them before it
+  uploads, and refuses an export that is over them.
+- Over `http`, the tool `export_result` exists only with this setting. In `stdio` it always exists and writes to a
+  directory of the computer (`directory`); with this setting it takes a `link`, too.
+
+An export runs in the background for at most one hour, as long as an upload link works.
 
 ## Sources
 
@@ -55,7 +80,7 @@ PERISCOPE_SOURCE_<i>_TYPE=…          # postgres | oracle | mssql | cosmos | bl
 PERISCOPE_SOURCE_<i>_<KEY>=…
 ```
 
-The name of a source is the name of its tool, so `get_result`, `read_result` and `cancel_query`, the tools for results, cannot be used.
+The name of a source is the name of its tool, so `get_result`, `read_result`, `export_result` and `cancel_query`, the tools for results, cannot be used.
 
 Keys for every source:
 
@@ -89,7 +114,7 @@ PERISCOPE_SOURCE_2_ROLES=Periscope.Finance, Periscope.Audit   # callers with eit
   whoever started them. Among the
   callers who may use a source, results stay shared.
 - Roles are read from the token on every call. A role taken away is gone with the caller's next token (within the
-  access token lifetime); a download URL issued before stays valid until it expires (`PERISCOPE_DOWNLOAD_URL_TTL`).
+  access token lifetime). What was exported before is in Lighttable, under Lighttable's own access rules.
 - Without sign-in (`stdio`, or `PERISCOPE_AUTH_MODE=none` on localhost) there are no roles, and the local user sees
   every source.
 - The roles decide who may ask Periscope, not what Periscope's own identity can reach. Two sources that the same
@@ -395,7 +420,7 @@ asks for.
 
 **Queries.** `inbound/partner-a/*.csv`, `outbound/**/*.xml`, or a prefix such as `archive/2026-`. `*` and `?` match
 within one path segment, `**` across segments. Each row is a file, a directory or a link, with `path`, `name`, `kind`,
-`size` and `modified`; files carry a `file` path to read or download them through the result. A query reads only the
+`size` and `modified`; files carry a `file` path to read or export them through the result. A query reads only the
 directories its pattern can match, starting at the deepest directory the pattern names; it fails with
 `limit_exceeded` when it would go deeper than `MAX_DEPTH` or read more than `MAX_ENTRIES` entries.
 

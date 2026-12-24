@@ -3,11 +3,12 @@ import { PeriscopeError } from '../core/errors.ts';
 import { isResultId, newResultId } from '../core/ids.ts';
 import type { Loggers } from '../core/logger.ts';
 import type { Signer } from '../core/signing.ts';
+import { sweepExports } from '../exports/state.ts';
 import type { PreparedQuery, SourceAdapter } from '../sources/adapter.ts';
 import { encodeFileReference } from './files.ts';
 import { concludeResult, Job } from './job.ts';
 import type { StoreDescriptor } from './parquet/protocol.ts';
-import { getJson, putJson, type ResultStore } from './store/store.ts';
+import { getJson, getVersionedJson, putJson, type ResultStore } from './store/store.ts';
 import type { JobState, Manifest } from './types.ts';
 import { CANCEL_PATH, MANIFEST_PATH, STATE_PATH } from './types.ts';
 import { type RowWindow, readWindow, type WindowLimits } from './window.ts';
@@ -251,8 +252,9 @@ export class ResultService {
     }
 
     /**
-     * Deletes expired results (filesystem store; Azure uses a lifecycle rule as well) and closes the results of
-     * queries whose replica died: they are stored as failed and get their `query.end` in the audit log.
+     * Deletes expired results (on Azure, a lifecycle rule deletes later what is left) and closes the results of
+     * queries and exports whose replica died: they are stored as failed and get their end in the audit log. A result
+     * that is being exported stays until that has ended.
      */
     async sweep(): Promise<number> {
         let deleted = 0;
@@ -279,8 +281,10 @@ export class ResultService {
         });
         if (manifest && Date.now() <= Date.parse(manifest.expiresAt)) {
             await this.#closeOrphan(manifest);
+            await sweepExports(store, resultId, this.#options.loggers);
             return false;
         }
+        if (manifest && (await sweepExports(store, resultId, this.#options.loggers))) return false;
         if (!manifest) {
             // A query that is just starting has stored its state and not yet its manifest. Anything older without
             // a manifest is what an interrupted deletion left behind.
@@ -293,10 +297,12 @@ export class ResultService {
 
     async #closeOrphan(manifest: Manifest): Promise<void> {
         if (manifest.status !== 'running' && manifest.status !== 'queued') return;
-        const state = await getJson<JobState>(this.#options.store, `${manifest.resultId}/${STATE_PATH}`);
-        if (!state || !isOrphaned(manifest, state, CLOSE_ORPHAN_MS)) return;
+        const stored = await getVersionedJson<JobState>(this.#options.store, `${manifest.resultId}/${STATE_PATH}`);
+        if (!stored || !isOrphaned(manifest, stored.value, CLOSE_ORPHAN_MS)) return;
+        const state = stored.value;
         concludeResult(manifest, state, REPLICA_STOPPED);
-        await putJson(this.#options.store, `${manifest.resultId}/${STATE_PATH}`, state);
+        // the replica is there after all and has just written
+        if (!(await stored.replace(state))) return;
         await putJson(this.#options.store, `${manifest.resultId}/${MANIFEST_PATH}`, manifest);
         this.#auditEnd(manifest, state);
     }

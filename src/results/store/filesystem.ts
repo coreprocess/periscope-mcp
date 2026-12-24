@@ -32,6 +32,12 @@ export class FilesystemResultStore implements ResultStore {
         await rename(temp, full);
     }
 
+    async replace(path: string, body: Buffer | string, _contentType: string, etag: string): Promise<boolean> {
+        if ((await this.head(path))?.etag !== etag) return false;
+        await this.put(path, body);
+        return true;
+    }
+
     async get(path: string): Promise<Buffer | undefined> {
         try {
             return await readFile(this.#path(path));
@@ -112,6 +118,16 @@ export class FilesystemResultStore implements ResultStore {
                 await rm(temp, { force: true });
             },
         };
+    }
+
+    async list(directory: string): Promise<string[]> {
+        try {
+            const entries = await readdir(this.#path(directory), { withFileTypes: true });
+            return entries.filter((entry) => entry.isFile()).map((entry) => entry.name);
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+            throw error;
+        }
     }
 
     async *listResults(): AsyncIterable<string> {

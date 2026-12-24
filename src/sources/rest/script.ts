@@ -12,8 +12,8 @@ export interface TransformContext extends HookContext {
     /** The request this response answers, as prepared. */
     request: RestRequest;
     /**
-     * A file link for a `GET` URL (absolute or a path under the base URL), served by fetching it again; `name` is the
-     * file name downloads use (default: the URL's last path segment), `size` the size in bytes, if known, for the
+     * A file link for a `GET` URL (absolute or a path under the base URL), read by fetching it again; `name` is the
+     * file name exports use (default: the URL's last path segment), `size` the size in bytes, if known, for the
      * result's file totals.
      */
     file(url: string, name?: string, size?: number): string;

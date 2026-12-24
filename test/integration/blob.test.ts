@@ -44,6 +44,7 @@ describe('blob source', () => {
             ['logs/app.log', log, 'text/plain'],
             ['logs/no-newline.txt', 'one\ntwo\nthree', 'text/plain'],
             ['images/pixel.png', PNG, 'image/png'],
+            ['empty/nothing.csv', '', 'text/csv'],
         ];
         for (const [name, body, type] of uploads) {
             await docs.getBlockBlobClient(name).uploadData(Buffer.from(body), {
@@ -155,6 +156,16 @@ describe('blob source', () => {
 
         await admin.getContainerClient('docs').getBlockBlobClient('logs/app.log').uploadData(Buffer.from('changed'));
         await assert.rejects(adapter.openFile(logRef as never), /changed after the query/);
+    });
+
+    it('tells the size of an empty blob, which has no range', async () => {
+        const content = await adapter.openFile(
+            { container: 'docs', name: 'empty/nothing.csv' },
+            { offset: 0, length: 1 }
+        );
+        assert.equal(content.size, 0);
+        assert.equal(content.contentType, 'text/csv');
+        for await (const _ of content.stream) assert.fail('content of an empty blob');
     });
 
     it('verifies file reference MACs per result', () => {

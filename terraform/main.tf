@@ -12,6 +12,7 @@ locals {
     PERISCOPE_RESULTS_CONTAINER   = azurerm_storage_container.results.name
     PERISCOPE_RESULTS_RETENTION   = "P${var.results_retention_days}D"
     AZURE_CLIENT_ID               = azurerm_user_assigned_identity.periscope.client_id
+    PERISCOPE_ARTIFACT_HOSTS      = join(",", var.artifact_hosts)
     PERISCOPE_SOURCE_N            = tostring(length(var.sources))
   }, var.settings)
 
@@ -36,7 +37,7 @@ locals {
 
   # Key Vault Secrets User per secret, never on the whole vault: the vault may hold other applications' secrets.
   key_vault_secret_scopes = merge(
-    { download-signing-key = azurerm_key_vault_secret.signing_key.resource_versionless_id },
+    { signing-key = azurerm_key_vault_secret.signing_key.resource_versionless_id },
     { for env, secret in local.source_secrets : env => "${var.key_vault_id}/secrets/${regex("/secrets/([^/]+)", secret.id)[0]}" }
   )
 }
@@ -81,7 +82,8 @@ resource "azurerm_storage_management_policy" "results" {
     }
     actions {
       base_blob {
-        delete_after_days_since_creation_greater_than = var.results_retention_days
+        # Only a safety net: Periscope deletes expired results itself, and keeps those that are still being exported.
+        delete_after_days_since_creation_greater_than = var.results_retention_days + 1
       }
     }
   }
@@ -139,10 +141,10 @@ resource "random_password" "signing_key" {
 }
 
 resource "azurerm_key_vault_secret" "signing_key" {
-  name         = "${var.name}-download-signing-key"
+  name         = "${var.name}-signing-key"
   key_vault_id = var.key_vault_id
   value        = random_password.signing_key.result
-  content_type = "periscope download signing key"
+  content_type = "periscope signing key"
 }
 
 resource "azurerm_container_app" "periscope" {
@@ -166,7 +168,7 @@ resource "azurerm_container_app" "periscope" {
   }
 
   secret {
-    name                = "download-signing-key"
+    name                = "signing-key"
     key_vault_secret_id = azurerm_key_vault_secret.signing_key.versionless_id
     identity            = azurerm_user_assigned_identity.periscope.id
   }
@@ -211,8 +213,8 @@ resource "azurerm_container_app" "periscope" {
       }
 
       env {
-        name        = "PERISCOPE_DOWNLOAD_SIGNING_KEY"
-        secret_name = "download-signing-key"
+        name        = "PERISCOPE_SIGNING_KEY"
+        secret_name = "signing-key"
       }
 
       dynamic "env" {

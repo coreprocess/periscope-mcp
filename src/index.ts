@@ -10,6 +10,7 @@ import { createLoggers } from './core/logger.ts';
 import { Signer } from './core/signing.ts';
 import { trustCertificates } from './core/tls.ts';
 import { VERSION } from './core/version.ts';
+import { ExportService } from './exports/service.ts';
 import type { StoreDescriptor } from './results/parquet/protocol.ts';
 import { ResultService } from './results/service.ts';
 import { AzureBlobResultStore } from './results/store/azureblob.ts';
@@ -63,13 +64,10 @@ const parseArgs = (argv: string[]): { envFiles: string[] } => {
 const main = async (): Promise<void> => {
     const { envFiles } = parseArgs(process.argv.slice(2));
     for (const file of envFiles) process.loadEnvFile(file);
-    if (process.env.PERISCOPE_TRANSPORT !== 'http' && process.env.PERISCOPE_PORT === undefined) {
-        process.env.PERISCOPE_PORT = '0';
-    }
     const config = loadConfig();
     const loggers = createLoggers({ level: config.logLevel, auditLog: config.auditLog, transport: config.transport });
     const { log } = loggers;
-    if (config.download.signingKeyGenerated) log.info('download signing key generated for this process');
+    if (config.signingKeyGenerated) log.info('signing key generated for this process');
     if (config.extraCaCerts.length > 0) {
         trustCertificates(config.extraCaCerts);
         log.info({ certificates: config.extraCaCerts.length }, 'additional CA certificates trusted');
@@ -97,7 +95,7 @@ const main = async (): Promise<void> => {
                   connectionString: config.results.connectionString,
                   container: config.results.container,
               };
-    const signer = new Signer(config.download.signingKey);
+    const signer = new Signer(config.signingKey);
     const service = new ResultService({
         store,
         storeDescriptor,
@@ -108,53 +106,55 @@ const main = async (): Promise<void> => {
         loggers,
         signer,
     });
+    const exports = new ExportService({
+        store,
+        maxConcurrentExportsPerUser: config.maxConcurrentQueriesPerUser,
+        loggers,
+    });
     const registry = new SourceRegistry(config.sources, log);
     void registry.initAll();
 
-    let publicUrl = config.publicUrl;
-    const context: ToolContext = { config, service, registry, signer, loggers, publicUrl: () => publicUrl };
-    const app = createHttpApp(
-        config,
-        context,
-        { store, signer, registry, loggers },
-        { mcp: config.transport === 'http' }
-    );
-    const { server, port } = await listen(app, config.host, config.port);
-    if (!process.env.PERISCOPE_PUBLIC_URL)
-        publicUrl = `http://${config.host === '0.0.0.0' ? '127.0.0.1' : config.host}:${port}`;
-    log.info(
-        { transport: config.transport, port, publicUrl, sources: registry.names(), store: config.results.store },
-        'periscope started'
-    );
-
-    if (config.transport === 'stdio') {
+    const context: ToolContext = { config, service, exports, registry, signer, loggers };
+    let http: Server | undefined;
+    if (config.transport === 'http') {
+        const { server, port } = await listen(createHttpApp(config, context), config.host, config.port);
+        http = server;
+        log.info({ port, publicUrl: config.publicUrl }, 'listening');
+    } else {
         const mcp = createMcpServer(context, callerOf(context, undefined));
         await mcp.connect(new StdioServerTransport());
-        process.stdin.on('close', () => void shutdown(server, 'stdin closed'));
+        process.stdin.on('close', () => void shutdown('stdin closed'));
     }
+    log.info(
+        { transport: config.transport, sources: registry.names(), store: config.results.store },
+        'periscope started'
+    );
 
     const timers = [
         setInterval(
             () => void service.sweep().catch((error) => log.warn({ err: error }, 'result sweep failed')),
             600_000
         ),
-        setInterval(() => void service.pollRemoteCancellations().catch(() => undefined), 5_000),
+        setInterval(() => {
+            void service.pollRemoteCancellations().catch(() => undefined);
+            void exports.pollRemoteCancellations().catch(() => undefined);
+        }, 5_000),
     ];
     let stopping = false;
-    const shutdown = async (http: Server, reason: string): Promise<void> => {
+    const shutdown = async (reason: string): Promise<void> => {
         if (stopping) return;
         stopping = true;
         log.info({ reason }, 'shutting down');
         for (const timer of timers) clearInterval(timer);
-        http.close();
-        await service.shutdown();
+        http?.close();
+        await Promise.all([service.shutdown(), exports.shutdown()]);
         await registry.closeAll();
         loggers.log.flush();
         loggers.audit.flush();
         setTimeout(() => process.exit(0), 200).unref();
     };
-    process.on('SIGTERM', () => void shutdown(server, 'SIGTERM'));
-    process.on('SIGINT', () => void shutdown(server, 'SIGINT'));
+    process.on('SIGTERM', () => void shutdown('SIGTERM'));
+    process.on('SIGINT', () => void shutdown('SIGINT'));
     process.on('unhandledRejection', (error) => log.error({ err: error }, 'unhandled rejection'));
 };
 

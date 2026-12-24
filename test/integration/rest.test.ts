@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { loadConfig, parseSources } from '../../src/config/env.ts';
+import { DirectoryTarget } from '../../src/artifacts/directory.ts';
+import { parseSources } from '../../src/config/env.ts';
 import { QueryRejectedError } from '../../src/core/errors.ts';
 import { nullLoggers } from '../../src/core/logger.ts';
 import { decodeFileReference } from '../../src/results/files.ts';
-import { createHttpApp } from '../../src/server/http.ts';
 import type { TokenRequest } from '../../src/sources/azure-token.ts';
-import { SourceRegistry } from '../../src/sources/registry.ts';
 import { RestAdapter } from '../../src/sources/rest/adapter.ts';
-import { createResultHarness, type ResultHarness } from '../helpers/results.ts';
+import { createResultHarness, type ResultHarness, testCaller } from '../helpers/results.ts';
 
 /**
  * A write-capable HTTP API: every request outside its read endpoints changes nothing here but is recorded as a write,
@@ -161,11 +162,27 @@ const startMock = async (): Promise<Mock> => {
                 case '/v1/files/report.pdf':
                     ranged(req, res, PDF);
                     return;
+                case '/v1/files/empty.csv':
+                    res.writeHead(req.headers.range ? 416 : 200, { 'content-type': 'text/csv', 'content-length': 0 });
+                    res.end();
+                    return;
                 case '/v1/files/stream.bin':
                     res.writeHead(200, { 'content-type': 'application/octet-stream', 'transfer-encoding': 'chunked' });
                     res.write(STREAM.subarray(0, 2_000));
                     res.end(STREAM.subarray(2_000));
                     return;
+                case '/v1/files/unsized.bin': {
+                    // supports Range, but never says how large the file is
+                    const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? '') ?? [];
+                    const isRange = start !== undefined;
+                    res.writeHead(isRange ? 206 : 200, {
+                        'content-type': 'application/octet-stream',
+                        'transfer-encoding': 'chunked',
+                        ...(isRange ? { 'content-range': `bytes ${start}-${end}/*` } : {}),
+                    });
+                    res.end(isRange ? STREAM.subarray(Number(start), Number(end) + 1) : STREAM);
+                    return;
+                }
                 case '/v1/files/stalled.bin': {
                     // ignores Range, as many file servers do, and stalls after the first chunk
                     const sized = url.searchParams.get('length') === 'known';
@@ -350,6 +367,8 @@ describe('rest source', () => {
         const streamed = await read('stream.bin', { offset: 1_990, length: 20 });
         assert.equal(streamed.size, STREAM.length);
         assert.deepEqual(streamed.data, STREAM.subarray(1_990, 2_010));
+        const empty = await read('empty.csv', { offset: 0, length: 1 });
+        assert.deepEqual(empty, { size: 0, data: Buffer.alloc(0), contentType: 'text/csv' });
         await assert.rejects(plain.openFile(linkOf(`${mock.origin}/v1/admin/wipe`, 'wipe')), {
             code: 'forbidden',
         });
@@ -375,6 +394,15 @@ describe('rest source', () => {
         const counted = await read(linkOf(url, 's'), { offset: 0, length: 1 });
         assert.deepEqual(counted, { size: STREAM.length, data: STREAM.subarray(0, 1), requests: 2 });
         assert.deepEqual(await read(linkOf(url, 's')), { size: STREAM.length, data: STREAM, requests: 1 });
+        // the same when the source answers a range and leaves the size open
+        const unsized = linkOf(`${mock.origin}/v1/files/unsized.bin`, 'u');
+        const { size, data } = await read(unsized, { offset: 0, length: 1 });
+        assert.deepEqual({ size, data }, { size: STREAM.length, data: STREAM.subarray(0, 1) });
+        assert.deepEqual(await read(unsized, { offset: 5, length: 10 }), {
+            size: STREAM.length,
+            data: STREAM.subarray(5, 15),
+            requests: 1,
+        });
         // content that does not match the size it was linked with fails instead of passing as complete
         for (const size of [STREAM.length - 1, STREAM.length + 1]) {
             await assert.rejects(read({ ...linkOf(url, 's'), size }), { code: 'source_error' }, String(size));
@@ -382,7 +410,7 @@ describe('rest source', () => {
     });
 
     it('releases a file opened only for its size, even when the source ignores ranges', async () => {
-        // the download route and read_result open 1 byte to learn the size and destroy the stream unread
+        // exports and read_result open 1 byte to learn the size and destroy the stream unread
         const short = await adapterOf({ ALLOW: 'GET /files/*', MAX_QUERY_DURATION: 'PT1S' });
         const url = `${mock.origin}/v1/files/stalled.bin`;
         const probes = [
@@ -397,45 +425,23 @@ describe('rest source', () => {
         await new Promise((resolve) => setTimeout(resolve, 1_200));
     });
 
-    it('serves linked files through the download route, with ranges', async () => {
-        const config = loadConfig({
-            PERISCOPE_TRANSPORT: 'http',
-            PERISCOPE_HOST: '127.0.0.1',
-            PERISCOPE_PORT: '0',
-            PERISCOPE_AUTH: 'none',
-            PERISCOPE_RESULTS_STORE: 'filesystem',
+    it('exports linked files under their own names', async () => {
+        const resultId = await harness.run(plain, 'GET /files/report.pdf');
+        const { manifest } = await harness.service.snapshot(resultId);
+        const [[file]] = (await harness.service.readRows(resultId, 0, 1, ['file'])).rows as [[string]];
+        const reference = decodeFileReference(harness.signer, resultId, file);
+        assert.ok(reference);
+        const directory = join(harness.dir, 'exported');
+        const exportId = await harness.exports.start({
+            manifest,
+            target: new DirectoryTarget(directory),
+            originals: { provider: plain, references: [reference] },
+            caller: testCaller,
         });
-        const loggers = nullLoggers();
-        const registry = new SourceRegistry([plain.config], loggers.log, () => plain);
-        const context = {
-            config,
-            service: harness.service,
-            registry,
-            signer: harness.signer,
-            loggers,
-            publicUrl: () => '',
-        };
-        const downloads = { store: harness.service.store, signer: harness.signer, registry, loggers };
-        const server = createHttpApp(config, context, downloads, { mcp: false }).listen(0, '127.0.0.1');
-        await new Promise((resolve) => server.once('listening', resolve));
-        try {
-            const resultId = await harness.run(plain, 'GET /files/report.pdf');
-            const [[file]] = (await harness.service.readRows(resultId, 0, 1, ['file'])).rows as [[string]];
-            const token = harness.signer.signToken({ r: resultId, u: 'test', e: Math.floor(Date.now() / 1000) + 600 });
-            const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/r/${token}/${file}`;
-            const part = await fetch(url, { headers: { range: 'bytes=10-19' } });
-            assert.equal(part.status, 206);
-            assert.deepEqual(Buffer.from(await part.arrayBuffer()), PDF.subarray(10, 20));
-            const whole = await fetch(url);
-            assert.equal(
-                whole.headers.get('content-disposition'),
-                `attachment; filename="Schadenbericht _bersicht _ 2026.pdf"; filename*=UTF-8''${encodeURIComponent(PDF_NAME)}`
-            );
-            assert.deepEqual(Buffer.from(await whole.arrayBuffer()), PDF);
-        } finally {
-            server.closeAllConnections();
-            await new Promise((resolve) => server.close(resolve));
-        }
+        const state = await harness.exports.get(resultId, exportId, 10_000);
+        assert.equal(state.status, 'succeeded', JSON.stringify(state.error));
+        assert.deepEqual(state.paths, [PDF_NAME]);
+        assert.deepEqual(await readFile(join(directory, PDF_NAME)), PDF);
     });
 
     it('follows redirects only within the allowlist', async () => {

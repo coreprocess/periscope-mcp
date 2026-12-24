@@ -19,7 +19,7 @@ Periscope is consumed by deployments that pin an image version and by agents tha
 
 - **Configuration:** environment variable names, accepted values and defaults (`docs/configuration.md`), including the per-source keys.
 - **Tools:** tool names, input parameters, and the shape of their responses (`get_result`, `read_result`, …).
-- **Result formats:** the manifest, block index and file layout (`docs/CONCEPT.md` §6), the format per source type, and the download URL scheme.
+- **Result formats:** the exported files and their manifest (`docs/CONCEPT.md` §6.4), and the format per source type.
 - **Terraform module:** input variables and outputs (`terraform/`).
 - **Read-only behavior:** a query that was accepted before but is rejected now (stricter guard) is a contract change for its users, even though it is the right change.
 

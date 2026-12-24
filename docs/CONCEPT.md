@@ -4,11 +4,11 @@ Status: draft for review · 2026-10-22
 
 Periscope is an MCP server that gives AI agents **strictly read-only** query access to data sources: Postgres, Oracle, SQL Server (including Azure SQL), MySQL and MariaDB, Azure Cosmos DB, Azure Blob Storage, Azure Log Analytics / Application Insights, Azure Resource Graph, Redis, KIM, SFTP servers and any HTTP API. Each project deploys its own instance and configures any number of data sources through environment variables.
 
-Agents get the full read capability of each source: free-form SQL, Cosmos queries, KQL, KIM queries, HTTP requests, and blob and file selection. All of it goes through one small set of generic tools. A query never returns data inline. It produces a **result** that the agent either pages through in windows, in context, or **downloads** over HTTP and processes with its own tools (`jq`, DuckDB, Python, …). The flow is the same for five rows or fifty million, and long-running exports come for free.
+Agents get the full read capability of each source: free-form SQL, Cosmos queries, KQL, KIM queries, HTTP requests, and blob and file selection. All of it goes through one small set of generic tools. A query never returns data inline. It produces a **result** that the agent either pages through in windows, in context, or **exports** as files and processes with its own tools (`jq`, DuckDB, Python, …). Files go to an artifact in **Lighttable**, a service that keeps files for agents and people; a Periscope that runs locally also writes them to a directory of the computer. The flow is the same for five rows or fifty million.
 
 Writes cannot get through. Some source types never offer write operations at all; on the others, writes are filtered out at several independent layers, and for HTTP APIs only the requests the operator lists as reads are sent.
 
-**Clients:** Claude Code in the IDE and on the CLI, and Claude Code on the web, including agent workflows that run unattended in the cloud. Any MCP client that supports the MCP authorization spec should work. Downloads need a client that can run `curl`.
+**Clients:** Claude Code in the IDE and on the CLI, and Claude Code on the web, including agent workflows that run unattended in the cloud. Any MCP client that supports the MCP authorization spec should work. Exports over HTTP need a client that also has Lighttable's tools, which create the artifact.
 
 ---
 
@@ -17,11 +17,11 @@ Writes cannot get through. Some source types never offer write operations at all
 **Goals**
 - One server, shipped as one Docker image, deployed per project and environment. Configuration through environment variables only.
 - Any number of named data sources per instance, each with a type and connection info.
-- **A small, generic tool set:** one tool per source, of the same form for every source type, and three tools for results. No type-specific tools.
+- **A small, generic tool set:** one tool per source, of the same form for every source type, and four tools for results. No type-specific tools.
 - **One way to retrieve data:**
   1. The source's tool starts the query and returns a result ID.
   2. `get_result` reports status and metadata.
-  3. `read_result` pages through the result in context, or a download URL fetches it in bulk.
+  3. `read_result` pages through the result in context, or `export_result` writes it as files.
 - **Large and long-running exports**, so agents can pull big datasets and work on them locally instead of in context.
 - **A read-only guarantee by design that does not depend on the credential.** Even with a write-capable credential (a shared database user, an account key), no write to a source can get through.
 - Safe, usable authentication for local and cloud clients, with no static API keys.
@@ -43,13 +43,13 @@ Writes cannot get through. Some source types never offer write operations at all
 | `mssql`        | SQL Server 2017+, Azure SQL Database, Azure SQL Managed Instance                       | T-SQL (SELECT)                                                                              | Parquet                                                              | Uses `mssql` on `tedious`. The driver is pinned with a small patch so that `decimal`/`numeric` and `money` values arrive as exact strings instead of floats.                                                                                           |
 | `mysql`        | MySQL 5.7+ and MariaDB 10.1+ (including Azure Database for MySQL)                      | SQL (SELECT)                                                                                | Parquet                                                              | Uses `mysql2`. Every query has a connection of its own, in a session the server holds to reading. Values are taken as the text the server sends, so decimals, 64-bit integers and dates arrive exactly.                                               |
 | `cosmos`       | Azure Cosmos DB for NoSQL                                                              | Cosmos NoSQL query language                                                                 | NDJSON (gzip)                                                        | The Mongo, Cassandra, Gremlin and Table APIs are out of scope.                                                                                                                                                                                         |
-| `blob`         | Azure Blob Storage                                                                     | Blob selection: glob/prefix plus optional tag filter                                        | Listing: NDJSON (gzip); contents: referenced in place, never copied  | Every listed blob is downloadable and readable through the result. Tables, Queues, Files and Data Lake are out of scope.                                                                                                                               |
+| `blob`         | Azure Blob Storage                                                                     | Blob selection: glob/prefix plus optional tag filter                                        | Listing: NDJSON (gzip); contents: referenced in place, never copied  | Every listed blob can be read and exported through the result. Tables, Queues, Files and Data Lake are out of scope.                                                                                                                               |
 | `redis`        | Redis (including Azure Cache for Redis and Azure Managed Redis), standalone or cluster | Read-only Redis commands (allowlist); `SCAN` iterates to completion, optionally with values | NDJSON (gzip)                                                        | Useful for inspecting caches, sessions and job queues (lists, streams, sorted sets).                                                                                                                                                                   |
 | `loganalytics` | Azure Log Analytics workspace                                                          | KQL                                                                                         | Parquet                                                              | Also covers **workspace-based Application Insights**, whose telemetry is stored in the workspace (`AppRequests`, `AppDependencies`, `AppTraces`, `AppExceptions`, `AppEvents`, `AppMetrics`, `AppPageViews`, `AppAvailabilityResults`, …).             |
 | `resourcegraph` | Azure Resource Graph: the resources of subscriptions, Defender for Cloud, changes, role assignments | KQL (the Resource Graph subset) | NDJSON (gzip) | Inventory and security posture across subscriptions: `resources`, `securityresources` (Defender alerts, recommendations, image vulnerabilities), `resourcechanges` (last 14 days), `authorizationresources`, `policyresources`, …. |
 | `kim`          | KIM: typed, versioned objects in collections, per stage                                | KIM node query language or record query language (one query)                                | NDJSON (gzip); offloaded contents: referenced in place, never copied | Read over KIM's HTTP API with a service account API key. Periscope pages through all matches itself, at one snapshot.                                                                                                                                  |
 | `rest`         | Any HTTP API: REST, RPC, GraphQL over `POST`                                           | One HTTP request: request line, header lines, body                                          | NDJSON (gzip); binary responses: referenced, fetched again on read   | Every request must match an operator-declared allowlist of methods and paths. An optional script signs in, pages and shapes responses.                                                                                                                 |
-| `sftp`         | A directory tree on an SFTP server (SSH File Transfer Protocol, version 3)             | File selection: glob or prefix under the configured root                                    | Listing: NDJSON (gzip); contents: referenced in place, never copied  | Every listed file is downloadable and readable through the result. Only the `sftp` subsystem is opened, with a client that can only read; the server is identified by a pinned host key.                                                              |
+| `sftp`         | A directory tree on an SFTP server (SSH File Transfer Protocol, version 3)             | File selection: glob or prefix under the configured root                                    | Listing: NDJSON (gzip); contents: referenced in place, never copied  | Every listed file can be read and exported through the result. Only the `sftp` subsystem is opened, with a client that can only read; the server is identified by a pinned host key.                                                              |
 
 Two points about Application Insights:
 - **Classic App Insights is retired.** Every App Insights resource is now workspace-based, so `loganalytics` covers it. Setting `RESOURCE_ID` to an App Insights resource scopes queries to that one app.
@@ -71,19 +71,23 @@ About `sftp`: an `sftp` source reads one directory tree, the configured `ROOT` o
                                       public gateway                 private network (VNet)
 Claude Code (IDE/CLI) ─┐  MCP + OAuth  (custom domain, TLS)    ┌───────────────────────────────────────────┐
 Claude Code (cloud)   ─┼─────────────▶ /mcp ──────────────────▶│ Periscope (container, internal ingress)   │
-claude.ai connector   ─┘                                       │   control plane: MCP tools                │
-                                                               │   query workers ──▶ sources (read-only)   │
-agent sandbox (curl, DuckDB, …) ─────▶ /r/<signed-token> ─────▶│   data plane: downloads ◀── result store  │
-                                                               └───────────────────────────────────────────┘
-                                                     Cosmos · Blob · Postgres · Oracle · SQL Server · MySQL · Log Analytics · Resource Graph · Redis · KIM · HTTP APIs · SFTP
-                                                     Result store: Periscope's own Blob container
+claude.ai connector   ─┘                                       │   MCP tools                               │
+        │                                                      │   query jobs ──▶ sources (read-only)      │
+        │ creates an artifact,                                 │       │                                   │
+        │ gets an upload link,                                 │       ▼                                   │
+        │ reads the files                                      │   result store ──▶ export jobs            │
+        ▼                                                      └───────────────────────│───────────────────┘
+   Lighttable ◀──────────────── files, through the upload link ────────────────────────┘
+
+Sources: Cosmos · Blob · Postgres · Oracle · SQL Server · MySQL · Log Analytics · Resource Graph · Redis · KIM · HTTP APIs · SFTP
+Result store: Periscope's own Blob container
 ```
 
-- **Deployment location:** data sources usually sit behind private endpoints, so Periscope runs **inside the private network** next to them. Only Periscope's endpoints are exposed publicly: `/mcp` behind OAuth, `/r/…` behind signed, expiring URLs.
-- **Control plane (MCP):** discover sources, describe metadata, start queries, check status, read windows.
-- **Data plane (HTTP):** download results. These are plain HTTP endpoints on the same container, so `curl` works and so does DuckDB's `read_parquet`/`read_json` over HTTPS.
-- **Result store:** Periscope's own Blob container, which is a separate storage account and never a source. Results are materialized there in parts, with a manifest, and deleted after a retention period. Replicas hold no state of their own. Any replica can answer `get_result`, `read_result` and downloads from the store.
-- **Transport:** MCP Streamable HTTP for deployed instances, and stdio for local development. In stdio mode the result store is a local directory, and Periscope also starts the HTTP data plane on `127.0.0.1`, so download URLs work the same way as in a deployment.
+- **Deployment location:** data sources usually sit behind private endpoints, so Periscope runs **inside the private network** next to them. Only `/mcp` is exposed publicly, behind OAuth, with the endpoints its sign-in needs.
+- **MCP tools:** discover sources, describe metadata, start queries, check status, read windows, start exports.
+- **Exports:** Periscope serves no files. It writes them to where the agent asked: through an upload link into an artifact in Lighttable, which has its own access rules, versions and download tools, or, when it runs locally, into a directory (§6.4).
+- **Result store:** Periscope's own Blob container, which is a separate storage account and never a source. Results are materialized there in parts, with a manifest, and deleted after a retention period. Replicas hold no state of their own. Any replica can answer `get_result` and `read_result` from the store, and start an export of any result.
+- **Transport:** MCP Streamable HTTP for deployed instances, and stdio for local development. In stdio mode the result store is a local directory, exports go to a local directory as well, and Periscope opens no port.
 - **Tech stack:** TypeScript on Node.js 24. Libraries and the reasoning behind them are in §9.1.
 
 ---
@@ -100,7 +104,7 @@ The authoritative, complete reference is [configuration.md](configuration.md); i
 | -------------------------------------------------------------- | ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
 | `PERISCOPE_TRANSPORT`                                          | `stdio`                                   | `stdio` or `http`                                                                                                       |
 | `PERISCOPE_PORT`                                               | `8080`                                    | HTTP port                                                                                                               |
-| `PERISCOPE_PUBLIC_URL`                                         | (required for http)                       | Public base URL, e.g. `https://periscope.example.com`. The MCP endpoint is `<base>/mcp` and downloads are `<base>/r/…`. |
+| `PERISCOPE_PUBLIC_URL`                                         | (required for http with Entra)            | Public base URL, e.g. `https://periscope.example.com`. The MCP endpoint is `<base>/mcp`; the sign-in is built on it.    |
 | `PERISCOPE_AUTH`                                               | `entra`                                   | `entra`, or `none` (only allowed with stdio or a localhost bind; requests with another Host or Origin are rejected)     |
 | `PERISCOPE_AUTH_TENANT_ID`                                     |                                           | Entra tenant                                                                                                            |
 | `PERISCOPE_AUTH_CLIENT_ID`                                     |                                           | Periscope app registration (expected audience)                                                                          |
@@ -109,13 +113,13 @@ The authoritative, complete reference is [configuration.md](configuration.md); i
 | `PERISCOPE_RESULTS_ACCOUNT_URL`, `PERISCOPE_RESULTS_CONTAINER` |                                           | Result store for `azureblob`, accessed with the managed identity; the deployment creates the container                  |
 | `PERISCOPE_RESULTS_DIR`                                        | `./.periscope/results`                    | Result store for `filesystem`                                                                                           |
 | `PERISCOPE_RESULTS_RETENTION`                                  | `PT24H`                                   | How long results are kept                                                                                               |
-| `PERISCOPE_RESULTS_PART_BYTES`                                 | `104857600`                               | Target stored (compressed) size of one result part. The first part closes earlier (§6.1).                               |
-| `PERISCOPE_DOWNLOAD_URL_TTL`                                   | `PT1H`                                    | Lifetime of a signed download URL. `get_result` always issues fresh URLs.                                               |
-| `PERISCOPE_DOWNLOAD_SIGNING_KEY`                               | (secret)                                  | HMAC key for download URLs. Rotating it revokes all outstanding URLs.                                                   |
+| `PERISCOPE_RESULTS_PART_BYTES`                                 | `16777216`                                | Target stored (compressed) size of one result part. The first part closes earlier (§6.1).                               |
+| `PERISCOPE_SIGNING_KEY`                                        | (secret)                                  | Key for the `file` references of rows (§6.1) and, in broker mode, the OAuth tokens (§7.2)                               |
+| `PERISCOPE_ARTIFACT_HOSTS`                                     | (none)                                    | Lighttable hosts that `export_result` may write to, each optionally with the address inside the network (§6.4)          |
 | `PERISCOPE_READ_MAX_ROWS`                                      | `500`                                     | Maximum rows per `read_result` window                                                                                   |
 | `PERISCOPE_READ_MAX_BYTES`                                     | `65536`                                   | Maximum response size per `read_result` window                                                                          |
-| `PERISCOPE_READ_MAX_VALUE_CHARS`                               | `2000`                                    | Values longer than this are truncated in windows (never in downloads)                                                   |
-| `PERISCOPE_MAX_CONCURRENT_QUERIES`                             | `4` per user                              | Concurrency limit                                                                                                       |
+| `PERISCOPE_READ_MAX_VALUE_CHARS`                               | `2000`                                    | Values longer than this are truncated in windows (never in exports)                                                     |
+| `PERISCOPE_MAX_CONCURRENT_QUERIES`                             | `4` per user                              | Concurrency limit for queries, and the same for exports                                                                 |
 | `PERISCOPE_ORACLE_DRIVER`                                      | `thin`                                    | `thick` for Oracle databases that require Native Network Encryption (Instant Client Basic Light in the image)           |
 | `PERISCOPE_EXTRA_CA_CERTS`                                     |                                           | PEM certificates trusted in addition to Node's bundled CAs, for sources behind an internal CA                           |
 | `PERISCOPE_AUDIT_LOG`                                          | `stdout`                                  | `stdout`, `stderr` or a file path (JSONL)                                                                               |
@@ -144,7 +148,7 @@ PERISCOPE_SOURCE_1_TYPE=blob
   - a source points at the result store
 
   This catches typos and stale entries early.
-- **`NAME`** is the name of the source's tool (§5): lowercase, `[a-z0-9_-]`, unique per instance, and none of `get_result`, `read_result`, `cancel_query`. The index only defines the order of the tools.
+- **`NAME`** is the name of the source's tool (§5): lowercase, `[a-z0-9_-]`, unique per instance, and none of `get_result`, `read_result`, `export_result`, `cancel_query`. The index only defines the order of the tools.
 
 **Common keys:**
 
@@ -184,7 +188,7 @@ PERISCOPE_SOURCE_1_TYPE=blob
   - `prepare(request, context)` runs before every request is sent. It adds credentials and headers, changes the request in place or returns a new one.
   - `transform(response, context)` gets every response as a standard fetch `Response`. It returns the documents, or `{ documents, next }`, where `next` is the request to send after it (the next page, or the same request again after signing in anew).
 
-  A request is `{ method, url, headers, body }`, with lower-case header names and a string body. Every hook gets `context.vars`, `context.fetch` and `context.signal`. `transform` also gets `context.request`, the request the response answers before `prepare`, and `context.file(url, name?, size?)`, which returns a file link for a `GET` URL (§6.1), served under `name` (default: the URL's last path segment); `size`, if known, counts into the result's `blobBytes`. The module scope is the script's memory: a token kept there lasts until the process restarts and is separate per replica.
+  A request is `{ method, url, headers, body }`, with lower-case header names and a string body. Every hook gets `context.vars`, `context.fetch` and `context.signal`. `transform` also gets `context.request`, the request the response answers before `prepare`, and `context.file(url, name?, size?)`, which returns a file link for a `GET` URL (§6.1), exported under `name` (default: the URL's last path segment); `size`, if known, counts into the result's `blobBytes`. The module scope is the script's memory: a token kept there lasts until the process restarts and is separate per replica.
 - **`VAR_<NAME>`:** values for the script, as `context.vars.<NAME>`: sign-in URLs, user names, passwords, client secrets. All are treated as secrets.
 - **`GUIDE`:** usage notes for agents (endpoints, paging, what fields mean), returned when the source is described (§5.1). `DESCRIPTION` stays the short summary at the start of the tool's description.
 - **`MAX_RESPONSE_BYTES`:** the largest response body Periscope reads into memory (default 64 MiB). Linked files stream and are not limited by it.
@@ -231,7 +235,8 @@ env = [
   { name = "AZURE_CLIENT_ID",                 value = azurerm_user_assigned_identity.periscope.client_id },
   { name = "PERISCOPE_RESULTS_ACCOUNT_URL",   value = azurerm_storage_account.periscope_results.primary_blob_endpoint },
   { name = "PERISCOPE_RESULTS_CONTAINER",     value = "results" },
-  { name = "PERISCOPE_DOWNLOAD_SIGNING_KEY",  secret_name = "periscope-download-signing-key" },
+  { name = "PERISCOPE_SIGNING_KEY",           secret_name = "periscope-signing-key" },
+  { name = "PERISCOPE_ARTIFACT_HOSTS",        value = "https://lighttable.example.com" },
 
   { name = "PERISCOPE_SOURCE_N",              value = "4" },
 
@@ -266,21 +271,24 @@ The Terraform module (§8.3) generates these variables from a list of source obj
 
 ## 5. Tools
 
-Every source is a tool of its own, named as the source. A client that lets its user switch tools on and off thereby decides source by source what an agent reaches, and the list of tools is the list of sources: there is no tool that lists them. Three more tools work on results. The source type only changes the query language and a few `options`.
+Every source is a tool of its own, named as the source. A client that lets its user switch tools on and off thereby decides source by source what an agent reaches, and the list of tools is the list of sources: there is no tool that lists them. Four more tools work on results. The source type only changes the query language and a few `options`.
 
 | Tool                                                 | Returns |
 | ---------------------------------------------------- | ------- |
 | `<source>(path?, filter?)`                           | Without `query`, describes the source, inline (§5.1): without `path` how to query it and its top level, with `path` one level of its metadata. |
 | `<source>(query, params?, options?)`                 | `{ resultId }`, immediately. Validation and guard errors are returned synchronously (§5.2). |
-| `get_result(resultId, wait?)`                        | Status and full result metadata: schema, row counts, part layout, download URLs and sizes, window limits (§5.3). |
+| `get_result(resultId, wait?)`                        | Status and full result metadata: schema, row counts, size, window limits, and the state of its exports (§5.3). |
 | `read_result(resultId, …window)`                     | One window of the result, inline (§5.4). |
-| `cancel_query(resultId)`                             | Stops a running query. Parts already written stay readable until the result expires. |
+| `export_result(resultId, link, files?)`              | Writes the result, or original files it refers to, as files to an artifact (§5.5). Started locally (stdio): `directory` instead of `link`. |
+| `cancel_query(resultId)`                             | Stops a running query; parts already written stay readable until the result expires. If the query has ended, stops the exports of the result that are running. |
 
 The description of a source's tool says what an agent needs to choose it: the operator's `DESCRIPTION`, the source type and the query language. It is the same for every caller and does not change while the source's configuration stays the same, so that a client's list of tools stays the same.
 
 A caller gets the tools of the sources they may use (§7.3). `query` together with `path` or `filter` is rejected with `invalid_argument`, and so are `params` or `options` without `query`. An empty value (`""`, `{}`, `[]`, `null`) counts as left out.
 
-All tools carry the MCP annotations `readOnlyHint: true` and `destructiveHint: false`.
+All tools carry the MCP annotations `readOnlyHint: true` and `destructiveHint: false`, except `export_result`: it reads its source and changes nothing there, but it writes files elsewhere, so it carries `readOnlyHint: false`.
+
+`export_result` exists where there is a place to export to: over HTTP only with `PERISCOPE_ARTIFACT_HOSTS`, in stdio mode always. The texts of the other tools mention exports only where it exists.
 
 ### 5.1 Describing a source
 
@@ -335,7 +343,7 @@ The call has a time limit of 45 s that covers connecting to the source, if that 
 get_result(resultId, wait?) → metadata
 ```
 
-`wait` long-polls for at most **10 s** until the status changes, so the agent doesn't need many polling calls on long jobs. It is deliberately capped low: a waiting request transfers no data, and no connection should sit idle longer than that (§8.2). The response is always bounded in size. Once the result has data, it contains everything needed to plan `read_result` windows and downloads:
+`wait` long-polls for at most **10 s** until the status changes, so the agent doesn't need many polling calls on long jobs. It is deliberately capped low: a waiting request transfers no data, and no connection should sit idle longer than that (§8.2). The response is always bounded in size. Once the result has data, it contains everything needed to plan `read_result` windows and to decide on an export:
 
 ```json
 {
@@ -359,14 +367,22 @@ get_result(resultId, wait?) → metadata
 
     "window": { "maxRows": 500, "maxBytes": 65536, "maxValueChars": 2000 },
 
-    "download": {
-        "manifestUrl": "https://periscope.example.com/r/eyJ…/manifest.json",
-        "urlExpiresAt": "2026-10-22T15:10:02Z",
+    "content": {
         "format": "ndjson",
         "compression": "gzip",
-        "fileCount": 19,
+        "fileCount": 25,
         "bytes": 412337911
     },
+
+    "exports": [
+        {
+            "exportId": "e_4Kd9x…",
+            "status": "running",
+            "startedAt": "2026-10-22T14:12:30Z",
+            "progress": { "files": 3, "bytes": 35204411 },
+            "total": { "files": 26, "bytes": 412339954 }
+        }
+    ],
 
     "stats": { "elapsedMs": 396112, "sourceCost": { "ru": 18234.2 } },
     "error": null
@@ -378,21 +394,19 @@ get_result(resultId, wait?) → metadata
 | `status`                               | `queued`, `running`, `succeeded`, `failed`, `cancelled` or `expired`                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `rowCount`                             | Total rows, known once `succeeded`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `availableRows`                        | Rows already materialized. They can be read with `read_result` while the query is still running.                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| `schema`                               | **SQL and KQL:** exact column names and types from the source. **Cosmos, KIM, REST, and blob and file listings:** inferred while materializing, with field paths, types and `presence` (share of rows that have the field). `sourceType` is the native type; `type` is the normalized type. Parquet results also carry `parquetType`, the exact stored type. For very wide schemas (e.g. heterogeneous Cosmos documents), only the first 200 columns are inline (`schemaTruncated: true`); the full schema is in the manifest. |
+| `schema`                               | **SQL and KQL:** exact column names and types from the source. **Cosmos, KIM, REST, and blob and file listings:** inferred while materializing, with field paths, types and `presence` (share of rows that have the field). `sourceType` is the native type; `type` is the normalized type. Parquet results also carry `parquetType`, the exact stored type. For very wide schemas (e.g. heterogeneous Cosmos documents), only the first 200 columns are inline (`schemaTruncated: true`); an export contains the full schema in its manifest. |
 | `window`                               | Limits for `read_result`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `download.manifestUrl`                 | **The single entry point for downloads.** The manifest (§6.4) lists every file with its row range, size and checksum, plus the block indexes. All its paths are relative to the manifest URL, so every other URL is derived from this one.                                                                                                                                                                                                                                                                           |
-| `download.format`                      | Fixed per source type (§6.1): `parquet` for Postgres, Oracle, SQL Server, MySQL and Log Analytics; `ndjson` with `compression: gzip` for Cosmos, Resource Graph, Redis, KIM, REST, and blob and file listings. Files are served exactly as stored (§6.4), so `.ndjson.gz` arrives compressed and is read with `zcat`, DuckDB `read_json` or pandas.                                                                                                                                                                                                   |
-| `download.fileCount`, `download.bytes` | Number of files and total download size, exactly as stored and transferred. This lets the agent decide whether to download at all without fetching the manifest.                                                                                                                                                                                                                                                                                                                                                     |
-| `urlExpiresAt`                         | The manifest URL, and every URL derived from it, is short-lived. Calling `get_result` again issues a fresh manifest URL until the result expires. Only the base changes; relative paths stay the same.                                                                                                                                                                                                                                                                                                               |
+| `content.format`                       | Fixed per source type (§6.1): `parquet` for Postgres, Oracle, SQL Server, MySQL and Log Analytics; `ndjson` with `compression: gzip` for Cosmos, Resource Graph, Redis, KIM, REST, and blob and file listings. |
+| `content.fileCount`, `content.bytes`   | Number of parts and their total size, exactly as stored and as an export writes them. This lets the agent decide whether to export at all. |
+| `exports`                              | The exports of the result; absent without any. First the one that runs, or else the latest, in detail; then up to ten more in short, the running before the ended and the later before the earlier. `moreExports` counts the rest. While one runs, `progress` and `total` count files and bytes. One that has succeeded names its `artifact` (`id`, `version`, `address`) or `directory`, one that is `failed`, `cancelled` or `unconfirmed` (§5.5) the `error`. `paths` are the names original files were given (§5.5), at most 50 here; `morePaths` counts the rest. The link of an export never appears. |
 | `stats.sourceCost`                     | Source-specific cost: Cosmos RUs, KIM queries and REST requests sent, rows scanned where available                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `error`                                | For `failed`: a code, a message, and whether partial data is available                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
-For blob, SFTP, KIM and REST results, `download` also contains `blobCount` and `blobBytes`: the number and total size of the referenced blobs or files, offloaded KIM contents or linked REST responses (as far as the API reported their size).
+For blob, SFTP, KIM and REST results, `content` also contains `blobCount` and `blobBytes`: the number and total size of the referenced blobs or files, offloaded KIM contents or linked REST responses (as far as the API reported their size).
 
+While `running`, the response contains `progress` (`rows`, `bytes`, `files`, elapsed time) and all metadata known so far. Once the query has ended, `wait` waits for the end of a running export instead.
 
-While `running`, the response contains `progress` (`rows`, `bytes`, `files`, elapsed time) and all metadata known so far. The manifest URL is already available. It lists the files completed so far, so downloads can start while the query is still running.
-
-`get_result` reports what is stored, on every replica alike: a status and its manifest are reported only once they have been written to the result store, so a `succeeded` result's manifest is already final when it is downloaded. `progress` is stored with each completed file and every 5 s.
+`get_result` reports what is stored, on every replica alike: a status and its manifest are reported only once they have been written to the result store, so a `succeeded` result can be exported at once, on any replica. `progress` is stored with each completed file and every 5 s.
 
 ### 5.4 `read_result`
 
@@ -411,14 +425,32 @@ read_result(resultId, file)                                # blob, SFTP, KIM and
 
   - `columns` projects to a subset of columns or JSON paths (Cosmos), for narrower windows.
   - Windows are capped by `window.maxRows` and `window.maxBytes`, whichever comes first.
-  - Long values are truncated to `maxValueChars`, and vectors are shown as `<vector dim=1536>`. The response counts how many values were truncated. Downloads always contain the full values.
+  - Long values are truncated to `maxValueChars`, and vectors are shown as `<vector dim=1536>`. The response counts how many values were truncated. Exports always contain the full values.
   - Windows can be read while the query is still running, up to `availableRows`. A window beyond that returns the current `status` and no rows, with `nextOffset` set to read from again; before the first rows of a Cosmos, Redis, KIM or blob result, `columns` is empty, as the schema is not inferred yet.
 - **Text files** in a `files` result are read by line range, with the same byte cap. A line index makes this fast even for large files (§6.2).
 - Windows on large results stay cheap: a window typically costs one small ranged read in the result store (§6.2).
 - **Images** in a `files` result come back as MCP image content, up to a size limit.
-- **Other binary content** (PDF, archives, Office documents) can't be read inline, only downloaded.
+- **Other binary content** (PDF, archives, Office documents) can't be read inline, only exported.
 
-### 5.5 Typical agent flow
+### 5.5 `export_result`
+
+```
+export_result(resultId, link, files?)          # over HTTP: to an artifact in Lighttable
+export_result(resultId, directory, files?)     # started locally (stdio): to a directory of the computer
+```
+
+- **`link`** is the upload link of an artifact, `https://<host>/l/<token>`, which the agent gets from Lighttable when it creates an artifact or a new version of one. A link works for one export, for at most one hour, and only if its host is one of `PERISCOPE_ARTIFACT_HOSTS`. It must be made without `keep_files`: a link that already holds files is refused.
+- **`directory`** is an absolute path of a directory that is empty or does not exist yet. In stdio mode with `PERISCOPE_ARTIFACT_HOSTS` both ways work, and a call names exactly one.
+- **Without `files`** the whole result goes out: every part exactly as stored, and a `manifest.json` that describes them (§6.4).
+- **With `files`** the named original files go out instead: up to 200 `file` values of rows, verbatim (blob, SFTP, KIM and REST results). They are read from the source at that moment, pinned as described in §6.1, and get readable names: the last segment of their name at the source, with an extension from the media type if it has none, and a number if two would be the same (`report (2).pdf`). `paths` in the answer lists the names in the order of `files`.
+- **Only a query that has ended** can be exported. One that failed or was cancelled can, too, if it has left parts; the manifest then says so.
+- **The answer** is the export as in `exports` of `get_result`. The call waits up to 10 s; an export that takes longer is reported as `running` and goes on in the background. `get_result` follows it, `cancel_query` stops it.
+- **Too large:** the limits of the artifact are asked for before anything is uploaded. An export over them fails with `too_large`, the sizes and the advice to narrow the query.
+- **A failed export** leaves no artifact version anybody could see, and in a directory none of its files. It is started again with a new upload link.
+- **Nothing foreign:** right before it completes the version, an export compares the files the link holds, by path and checksum, with those it has uploaded, and completes it with the digest of what it compared, which Lighttable checks once more. If something else used the link at the same time, the export fails.
+- **`unconfirmed`** is an export that has written all its files and never learned whether the version was completed: Lighttable did not answer, refused the repetition of a request it had not answered, or the replica stopped at that moment. The agent looks at the artifact before it exports again.
+
+### 5.6 Typical agent flow
 
 ```
 appdata()                                                     → how to query it (cosmos), its databases
@@ -426,9 +458,12 @@ appdata(path: "main/claims")                                  → partition key,
 appdata(query: "SELECT * FROM c WHERE c.year = @y",
         params: { "@y": 2026 }, options: { "container": "claims" }) → r_7Hq2kV
 read_result("r_7Hq2kV", limit: 20)                            → first rows, while still running
-get_result("r_7Hq2kV", wait: 10)                              → succeeded, 1.8M rows, 19 files, 412 MB
-M="<download.manifestUrl>"; B="${M%/manifest.json}"
-curl -fsS "$M" | jq -r '.files[].path' | xargs -P4 -I{} curl -fsS --create-dirs -o {} "$B/{}"
+get_result("r_7Hq2kV", wait: 10)                              → succeeded, 1.8M rows, 25 files, 412 MB
+                                                              → in Lighttable: create an artifact, get its upload link
+export_result("r_7Hq2kV", link: "https://lighttable.example.com/l/…")
+                                                              → running, 3 of 26 files
+get_result("r_7Hq2kV", wait: 10)                              → export succeeded: artifact, version 1
+                                                              → in Lighttable: fetch the files into the sandbox
 duckdb -c "SELECT status, count(*) FROM read_json('part-*.ndjson.gz') GROUP BY 1"
 ```
 
@@ -436,7 +471,7 @@ For a Postgres, Oracle, SQL Server, MySQL or Log Analytics result, the same flow
 
 ---
 
-## 6. Results and data plane
+## 6. Results and exports
 
 ### 6.1 Result model
 
@@ -444,26 +479,28 @@ Every query produces a **result**, materialized in the result store:
 
 ```
 results/<resultId>/
-  manifest.json                public manifest (§6.4): format, schema, files, indexes
-  state.json                   internal job state: creator, query hash, heartbeat, stats (never served)
+  manifest.json                format, schema, parts
+  state.json                   job state: creator, query hash, heartbeat, stats
   part-0000.parquet            (or part-0000.ndjson.gz, depending on the source type)
   part-0001.parquet
   …
-  index/part-0000.json         index for every part: gzip members or row groups, plus Parquet stats (§6.4)
-  index/files/….json           line index for referenced text blobs, built on first use (§6.2)
+  index/part-0000.json         block index of an NDJSON part (§6.2)
+  index/files/….json           line index for referenced text files, built on first use (§6.2)
+  exports/<exportId>.json      state of an export: progress, outcome, where it went (never its link; §6.3)
 ```
 
-Everything except `state.json` is downloadable through the manifest URL. Blob results also expose the referenced source blobs under the virtual path `files/…` (§6.4), SFTP results the listed files, KIM results their offloaded contents, and REST results their binary responses. They are served from the source and never copied. Indexes live under `index/`, so they can never collide with blob names under `files/`.
-- **Parts** are written as the query streams. Each part is a **self-contained file**, closed at about `PERISCOPE_RESULTS_PART_BYTES` (stored size) and recorded in the manifest with its row range, size and checksum. That's what makes reading during execution, paging by offset and parallel downloads possible. Most results consist of a single part.
+All of it is internal. An export copies the parts and writes a manifest of its own (§6.4). Rows of blob results refer to the blobs of the source by a `file` value (`files/…`), those of SFTP results to the listed files, KIM results to their offloaded contents, and REST results to their binary responses. A reference is signed for its one result, so it leads only to what the query has listed; `read_result` and `export_result` take it. The contents stay in the source and are never copied into the result store.
+- **Parts** are written as the query streams. Each part is a **self-contained file**, closed at about `PERISCOPE_RESULTS_PART_BYTES` (stored size, 16 MiB by default) and recorded in the manifest with its row range, size and checksum. That's what makes reading during execution and paging by offset possible. Most results consist of a single part.
+- **No part exceeds 30 MB** with the default size, so that an agent can load each one into a sandbox that takes files up to that size. A part that is full closes within a batch of rows, the first one included, and exceeds its target by at most a row group and two slices of rows (Parquet, together about 12 MiB) or a block (NDJSON, about 1 MiB), even if nothing can be compressed. A row of 4 MiB or more that could take the open part beyond its target begins a new one. Only a single row that is larger itself makes a larger part.
 - **The first part closes early**, after a few thousand rows or a few seconds, whichever comes first. The first rows of a long-running query are then readable almost immediately. Later parts close by size only, so slow queries don't produce many tiny parts.
 - **Formats: exactly one per source type, with no format option.**
 
   | Source type                                   | Format                                                               | Why                                                                                                                                                                                                                                                                    |
   | --------------------------------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-  | `postgres`, `oracle`, `mssql`, `mysql`, `loganalytics` | **Parquet**, ZSTD-compressed                                     | The result schema is known from the driver metadata before the first row, so typed columns can be written directly. DuckDB, pandas and polars read Parquet natively and fast, and DuckDB can query it over HTTP with Range requests without downloading it completely. |
+  | `postgres`, `oracle`, `mssql`, `mysql`, `loganalytics` | **Parquet**, ZSTD-compressed                                     | The result schema is known from the driver metadata before the first row, so typed columns can be written directly. DuckDB, pandas and polars read Parquet natively and fast. |
   | `cosmos`                                      | **NDJSON**, block-compressed gzip, one document per line             | Documents are heterogeneous and nested. NDJSON keeps them exactly as stored, and `jq`, DuckDB `read_json` and pandas handle it directly.                                                                                                                               |
   | `blob` (listing)                              | **NDJSON**, block-compressed gzip, one blob per line                 | Metadata and tags are free-form maps.                                                                                                                                                                                                                                  |
-  | `blob` (contents)                             | **Referenced in place** in the source, never copied                  | Served unchanged from the source (see blob results below).                                                                                                                                                                                                             |
+  | `blob` (contents)                             | **Referenced in place** in the source, never copied                  | Read unchanged from the source (see blob results below).                                                                                                                                                                                                             |
   | `sftp` (listing)                              | **NDJSON**, block-compressed gzip, one file, directory or link per line | Rows differ by kind: files carry a reference, links their target.                                                                                                                                                          |
   | `sftp` (contents)                             | **Referenced in place** on the server, never copied                  | Read from the server on demand (see SFTP results below).                                                                                                                                                                     |
   | `redis`                                       | **NDJSON**, block-compressed gzip                                    | Redis values have different shapes per type (strings, hashes, lists, sets, sorted sets, streams, JSON).                                                                                                                                                                |
@@ -485,14 +522,14 @@ Everything except `state.json` is downloadable through the manifest URL. Blob re
 - **`explain` results** are Parquet with a single text column (one plan line per row). For SQL Server it is the estimated plan from `SET SHOWPLAN_TEXT`: the statement is compiled, not executed, and the login needs the `SHOWPLAN` permission. For MySQL and MariaDB it is the server's `EXPLAIN` of the statement, with the columns the server gives it.
 - **Blob results:**
   - **The result is the listing:** one row per selected blob, with name, size, content type, last modified, ETag (and version ID or snapshot if included), and metadata and tags if requested.
-  - **Contents are referenced, not copied.** Every row carries a `file` path, relative to the manifest URL. It is used for downloads and for `read_result` (text and image windows). Periscope serves these paths straight from the source storage account through its read-only client (§6.4). Blobs that already exist are never duplicated, the result is complete as soon as the listing is, and the result store only holds the listing and indexes.
-  - **Pinned to the state at query time.** Each reference carries the blob's ETag, or its version ID or snapshot when those were listed. Periscope reads with `If-Match: <etag>`, or addresses the exact version or snapshot. If a blob was changed or deleted after the query, the download fails cleanly with `412 Precondition Failed` or `404`, so the data can never silently differ from the listing. Re-running the query gives a fresh listing. With blob versioning enabled on the account, references to versions stay valid even after the blob is overwritten.
+  - **Contents are referenced, not copied.** Every row carries a `file` value. `read_result` takes it for text and image windows, `export_result` to export the blob. Both read straight from the source storage account through the read-only client. Blobs that already exist are never duplicated, the result is complete as soon as the listing is, and the result store only holds the listing and indexes.
+  - **Pinned to the state at query time.** Each reference carries the blob's ETag, or its version ID or snapshot when those were listed. Periscope reads with `If-Match: <etag>`, or addresses the exact version or snapshot. If a blob was changed or deleted after the query, reading or exporting it fails cleanly with `precondition_failed` or `not_found`, so the data can never silently differ from the listing. Re-running the query gives a fresh listing. With blob versioning enabled on the account, references to versions stay valid even after the blob is overwritten.
 - **SFTP results:**
   - **The result is the listing:** one row per file, directory and link the pattern matches, with `path` (relative to the root), `name`, `kind` (`file`, `directory`, `symlink`, `other`), `size` and `modified`. Names are kept as the server sends them, umlauts and spaces included; a name whose bytes are not UTF-8 is listed with `unreadableName: true` and cannot be read.
   - **The walk.** A query starts at the deepest directory its pattern names and enters only directories the pattern can match, depth first, in the pages the server sends (OpenSSH: 100 entries each), so a directory with hundreds of thousands of entries is never held in memory. It fails with `limit_exceeded` when it would enter a directory deeper than `MAX_DEPTH` below the root or has read more than `MAX_ENTRIES` entries; the error names the limit. A directory that the server's user may not list appears as a row with `unreadable: true`, so the result says where it is incomplete; one that disappears during the walk is left out.
   - **Links** are listed with `target` (the path under the root they lead to) and `targetKind`, and take the size and time of their target. A link to a directory is entered, a link to a file gets a reference, in both cases only if the target lies under the root. A link that leads out of the root or nowhere has `target: null` and is not followed, and a link that leads back to a directory the walk is in, directly or through other links, is listed and not entered again (§7.1 A).
-  - **Contents are referenced, not copied,** like blob contents: every file row carries a `file` path for downloads and `read_result`, served from the server through the read-only client with ranged reads. The content type is derived from the file name's extension, since SFTP stores none.
-  - **Pinned to the state at query time** as far as SFTP allows: a reference carries the file's size and modification time, and a read fails with `412 Precondition Failed` if either differs, or `404` if the file is gone. A file rewritten with the same size within the same second goes unnoticed.
+  - **Contents are referenced, not copied,** like blob contents: every file row carries a `file` value for `read_result` and `export_result`, read from the server through the read-only client with ranged reads. The content type is derived from the file name's extension, since SFTP stores none.
+  - **Pinned to the state at query time** as far as SFTP allows: a reference carries the file's size and modification time, and a read fails with `precondition_failed` if either differs, or `not_found` if the file is gone. A file rewritten with the same size within the same second goes unnoticed.
 - **Redis results:**
   - **Single commands** produce rows that follow the reply shape:
     - a scalar becomes one row `{value}`
@@ -512,9 +549,9 @@ Everything except `state.json` is downloadable through the manifest URL. Blob re
     - `values`: the picked values, nested, in KIM's object format
     - `shapes`: the shape of every picked path (`{"amount": "PreciseNumber"}`)
     - `withheld`: the paths KIM did not disclose, with the reason (`sensitive`, `secret`, `permission`, `anonymized`, …)
-    - `files`: offloaded `Text`, `Bytes`, `Json` and `RichText` contents, each as a signed `files/…` link with its size
+    - `files`: offloaded `Text`, `Bytes`, `Json` and `RichText` contents, each as a signed `files/…` reference with its size
     - `related`: the nodes of other objects that the `pick` reached through reference crossings, by object URL
-  - **Offloaded contents are referenced, not copied,** like blob contents. Each link is pinned to the object version (`v~<version>`), and Periscope serves it from KIM's Bytes API (`/bytes/<stage>/<collection>/<object>@<version>/<path>`) with Range, so text and image windows work as for blobs. The media type of a `File` object's content is read from its `mediaType` sibling.
+  - **Offloaded contents are referenced, not copied,** like blob contents. Each link is pinned to the object version (`v~<version>`), and Periscope reads it from KIM's Bytes API (`/bytes/<stage>/<collection>/<object>@<version>/<path>`) with Range, so text and image windows work as for blobs. The media type of a `File` object's content is read from its `mediaType` sibling.
   - **Paging.** KIM keeps no server-side cursor, returns at most 500 entries per window, and caps every answer at a 4 MiB result budget. Periscope therefore pages itself:
     - **Record queries:** Periscope appends `first <n> skip <m>`.
     - **Node queries without a window:** Periscope inserts `first <n> after (<anchors>, "<position>")`. The anchors are the last object's order keys, spelled as constructors in their own comparison domain (`Instant(2026-01-21T20:00:00Z)`, `PreciseNumber(1500.00)`); a bare string would compare as text. The order-key fields are added to `pick`, so their values are in the answer. Only plain `$.field` keys and `$::position` can be anchored; other orderings need a written window or a record query.
@@ -523,7 +560,7 @@ Everything except `state.json` is downloadable through the manifest URL. Blob re
 - **REST results:**
   - **Without a `transform`:** a JSON array becomes one document per element and any other JSON value one document. A text response becomes `{ text }`, a `HEAD` response `{ status, contentType, size }`. Binary content of a `GET` becomes `{ contentType, size, file }`; binary content of another method can't be fetched again and fails the query. A response outside 2xx fails the query with its status and the start of its body.
   - **With a `transform`:** the documents it returns, page by page. Its `next` request is sent after it, until it returns none or `MAX_REQUESTS` is reached.
-  - **Binary responses are referenced, not copied.** A link holds the URL, signed and bound to the result like a blob link. Reading it fetches the URL again through the wire guard and `prepare` (§7.1 C), signed in with the identity's token where `AUTH=azure` applies to its origin, with a Range request; if the API ignores Range, Periscope skips to the requested bytes itself. A link is not pinned: the content may have changed since the query. `transform` links any allowed `GET` URL with `context.file(url, name?, size?)`, for instance the download URL in a file's metadata, under the file's real name; a `size` is signed into the link (`z~<size>`). Content always streams through, nothing is buffered. Its size comes from `Content-Length`; without one, from the link, or else from a first fetch that only counts the bytes, remembered per URL (at most 1,000). Content without a length is held to that size byte for byte: more or fewer bytes abort the transfer, so a changed file never passes as complete. Without a `transform`, a link is named after the response's `Content-Disposition`, or else the URL's last path segment. Downloads send the name as `filename` (ASCII) and `filename*` (UTF-8, RFC 6266).
+  - **Binary responses are referenced, not copied.** A link holds the URL, signed and bound to the result like a blob link. Reading it fetches the URL again through the wire guard and `prepare` (§7.1 C), signed in with the identity's token where `AUTH=azure` applies to its origin, with a Range request; if the API ignores Range, Periscope skips to the requested bytes itself. A link is not pinned: the content may have changed since the query. `transform` links any allowed `GET` URL with `context.file(url, name?, size?)`, for instance the download URL in a file's metadata, under the file's real name; a `size` is signed into the link (`z~<size>`). Content always streams through, nothing is buffered. Its size comes from `Content-Length`; without one, from the link, or else from a first fetch that only counts the bytes, remembered per URL (at most 1,000). Content without a length is held to that size byte for byte: more or fewer bytes abort the transfer, so a changed file never passes as complete. Without a `transform`, a link is named after the response's `Content-Disposition`, or else the URL's last path segment.
 - **Consistency:**
   - **Postgres:** the query runs in a single `REPEATABLE READ READ ONLY` transaction, so the result is one snapshot.
   - **Oracle:** `SET TRANSACTION READ ONLY` gives read consistency across the whole query. Very long queries risk ORA-01555 (snapshot too old).
@@ -534,24 +571,23 @@ Everything except `state.json` is downloadable through the manifest URL. Blob re
 
 ### 6.2 Physical layout and random access
 
-Results are **compressed at rest and served exactly as stored**. Each format is laid out so that `read_result` can jump to any row with one small ranged read from the result store, without decompressing whole files. Downloads are plain static bytes, so Range and resume work without any content negotiation.
+Results are **compressed at rest and exported exactly as stored**. Each format is laid out so that `read_result` can jump to any row with one small ranged read from the result store, without decompressing whole files. An export only copies bytes.
 
 **NDJSON: block-compressed gzip**
 - **Blocks.** A part is a sequence of **independent gzip members ("blocks")**. A block holds about 1 MiB of uncompressed NDJSON, or at most 10,000 rows, whichever comes first. A row is never split across blocks. A single row larger than the block size (e.g. a Cosmos document near the 2 MB limit) gets a block of its own.
 - **It's standard gzip.** Concatenated gzip members are valid gzip (RFC 1952), so the file is an ordinary `.ndjson.gz` for every tool: `zcat`, `gzip -d`, `jq` via `zcat`, DuckDB `read_json`, pandas and Python's `gzip` module. This is the same technique as BGZF in genomics. No special reader is needed.
-- **Block index.** While writing, Periscope records each block's `rowStart`, `rowCount`, `byteOffset` and `byteLength` in `index/part-NNNN.json`, written when the part closes. Per 100 MB part that's a few hundred entries. It is the same file Periscope uses for `read_result`, and it can be downloaded like any other file (format in §6.4). Agents can therefore fetch arbitrary row ranges from a remote result with a plain HTTP Range request, without downloading the whole part.
+- **Block index.** While writing, Periscope records each block's `rowStart`, `rowCount`, `byteOffset` and `byteLength` in `index/part-NNNN.json`, written when the part closes. Per part that's rarely more than a few hundred entries. `read_result` finds its blocks with it; it is internal and not exported.
 - **Cost:** each block starts with an empty compression dictionary. At ~1 MiB per block that costs a few percent of compression ratio compared with one continuous stream.
 
 **Parquet: row groups and pages**
-- **Row groups.** Parquet has random access built in. Each part has several **row groups**, targeting about 50,000 rows or ~32 MiB uncompressed, whichever comes first. The file footer records each row group's row count and byte offsets of its column chunks.
+- **Row groups.** Parquet has random access built in. Each part has several **row groups**, targeting about 50,000 rows or ~8 MiB uncompressed, whichever comes first. The file footer records each row group's row count and byte offsets of its column chunks.
 - **Page index.** The writer also emits the Parquet **page index** (column and offset index), so a reader can find the pages that contain a given row range inside a row group.
 - **Page size** is about 64 KiB, so every column chunk has several pages and the page index is actually written. Writers only emit it for chunks with more than one page.
 - **No extra compression.** Parquet compresses internally per page (ZSTD), so it needs no outer compression.
-- **Index file too.** Periscope also writes `index/part-NNNN.json` for Parquet parts, listing row groups and per-part column statistics. Periscope itself reads the footer, but agents get the same overview with `jq`, without a Parquet reader (§6.4).
 
 **Text files in blob contents**
 
-Blob contents stay in the source (§6.1). For text content types, Periscope builds a **line index** (the byte offset of every 1,000th line) **on the first line window** a caller requests for that blob. It streams the blob once from the source, pinned to its ETag, and stores the index under `index/files/…`. Later line windows on large log or CSV files then need one ranged read against the source as well. Files on an SFTP server and offloaded KIM contents get the same line index, read pinned to their size and modification time or to the object version. Binary files get no index. They are only downloadable, except images (§5.4).
+Blob contents stay in the source (§6.1). For text content types, Periscope builds a **line index** (the byte offset of every 1,000th line) **on the first line window** a caller requests for that blob. It streams the blob once from the source, pinned to its ETag, and stores the index under `index/files/…`. Later line windows on large log or CSV files then need one ranged read against the source as well. Files on an SFTP server and offloaded KIM contents get the same line index, read pinned to their size and modification time or to the object version. Binary files get no index. They can only be exported, except images (§5.4).
 
 **How `read_result(offset, limit)` resolves a window**
 1. The manifest's part list (`rowStart`, `rowCount`) gives the part that holds `offset`.
@@ -563,12 +599,13 @@ Blob contents stay in the source (§6.1). For text content types, Periscope buil
 Replicas cache block indexes and Parquet footers in a small in-memory LRU, so consecutive windows usually cost a single ranged read. Typical windows touch 1–2 blocks or one row group, no matter how large the result is.
 
 **Sizes**
-- `PERISCOPE_RESULTS_PART_BYTES`, `MAX_RESULT_BYTES` and `download.bytes` all refer to **stored, compressed** bytes: exactly what is downloaded and what lands on the agent's disk.
+- `PERISCOPE_RESULTS_PART_BYTES`, `MAX_RESULT_BYTES` and `content.bytes` all refer to **stored, compressed** bytes: exactly what an export writes and what lands on the agent's disk.
 - Block size and row-group size are internal defaults, documented but not configurable at first.
 
 ### 6.3 Execution
 
 - **Jobs** run in the replica that accepted the query. `state.json` holds a heartbeat. If a replica dies, the result reads as `failed` (with partial data, if any) once the heartbeat is 30 s old, and the agent can re-run the query. A running replica stores that outcome with a sweep (every ten minutes) once the heartbeat is five minutes old, and writes the query's `query.end` to the audit log; the longer wait keeps it from overwriting what a replica that is only slow would still store. A replica that shuts down (SIGTERM) takes no new queries, fails its running jobs at once with code `internal`, including one that is just starting, and waits up to 5 s until their final manifests are stored, so `get_result` reports the restart right away. The sweep deletes only what has expired: a result it cannot read at the moment is left for the next sweep, and so is a query that has stored its state but not yet its manifest. A manifest cut off by a crash counts as none.
+- **Exports are jobs like queries.** An export runs in the replica that accepted it and keeps its state under `exports/`: a heartbeat every 5 s, progress, and how it ended. Every replica reports it from there, and a cancellation reaches it over a marker, as for queries. Its link is only in the memory of the replica that runs it, so no other replica can take it over: when a replica dies, its exports read as `failed` after 30 s, the sweep stores that and writes the `export.end`, and the agent exports again to a new link. Before an export completes the version, it notes that in its state; one whose replica dies after that reads as `unconfirmed` instead. How an export ended is stored before it is reported and audited, and tried again until the store takes it. The sweep closes an export only if its state is still the one it has read; a replica that was cut off from the store for longer than that corrects the outcome when the store is back, and writes a second `export.end`. A shutdown fails running exports at once. An export ends after an hour at the latest, as long as a link works. The sweep keeps a result that has expired until its exports have ended.
 - **Long-running queries** are bounded by `MAX_QUERY_DURATION` and `MAX_RESULT_BYTES` per source. They are independent of HTTP and MCP request timeouts.
 - **A job never waits for its source to stop.** When a query is cancelled, reaches its maximum duration or is interrupted by a shutdown, the source is told to stop (below), and the job ends in the same moment: it stores `cancelled` or `failed` and writes its `query.end`, whether or not the source's client reacts. A client that ignores the abort is left behind; what it still does has no taker.
 - **Per source type:**
@@ -585,7 +622,7 @@ Replicas cache block indexes and Parquet footers in a small in-memory LRU, so co
   - **KIM:** one HTTP query per page of at most 500 entries, at one pinned snapshot (§6.1); each request's timeout is the time left until `MAX_QUERY_DURATION`.
   - **Sources queried over HTTP** (Log Analytics, Resource Graph, KIM, REST) share one kind of client: it waits for the response headers, and for further body bytes, as long as the source's `MAX_QUERY_DURATION`. Node's own `fetch` gives up after 300 s without response headers, which would end a longer query with an unexplained network error instead of the source's timeout.
   - **REST:** one request at a time, the next one only after `transform` returned it, up to `MAX_REQUESTS`. Every response body is capped at `MAX_RESPONSE_BYTES`. Redirects are followed by Periscope itself, at most five hops, each one guarded (§7.1 C).
-- **Limits:** concurrent queries per user, result size and duration per source, and a total size limit for the result store.
+- **Limits:** concurrent queries per user, as many exports per user, result size and duration per source, and a total size limit for the result store.
 - **Cancellation:** `cancel_query` ends the job as described and returns its final status. For a query that another replica runs it leaves a marker, which that replica finds within 5 s, and waits up to 7 s for the outcome. How each source is told to stop, on a cancellation as on a timeout:
   - **Postgres:** `pg_cancel_backend` on Periscope's own session, sent over one of the connections kept for that (above). If the server does not answer within 5 s (a dead network path), the connection is closed, so it does not stay taken from the pool; the cancellation itself has the same limit. The connection goes back to the pool only after the cancellation has run, so it cannot hit the next query on the same session. The server drops a cancellation that arrives between preparing and executing a query, so it is repeated until the query has ended. A connection that is lost while in use fails its query at once and leaves the pool.
   - **Oracle:** `connection.break()`; every round trip is also limited by `callTimeout`. The connection of an aborted query is closed, not reused.
@@ -599,33 +636,36 @@ Replicas cache block indexes and Parquet footers in a small in-memory LRU, so co
   - A SQL query aborted before its first rows were read rolls back and returns its connection at once; its statement is not sent any more.
   - After an abort the job does not ask a source for another batch.
 
-### 6.4 Downloads
+### 6.4 Exports
 
-**Serving**
-- **One URL per result.** `get_result` returns only the manifest URL, `https://…/r/<token>/manifest.json`. The token covers the whole result. Every other file is addressed by its path relative to the manifest: `part-NNNN.<ext>`, `index/…`, `files/…`, resolved like any relative URL (RFC 3986). Path segments are percent-encoded, which matters for blob names: a row's `file` value is already encoded and is appended as it is. `HEAD` is supported for sizes. Only `state.json` is never served.
-- **Token:** HMAC-signed with `PERISCOPE_DOWNLOAD_SIGNING_KEY`. It contains the result ID, the issuing user and an expiry (`PERISCOPE_DOWNLOAD_URL_TTL`). It's stateless, so it works on any replica. When it expires, a new `get_result` call yields a new base. Scripts only swap the prefix, and Range resume continues against the new base.
-- **Served as stored.** Periscope streams the stored bytes from the result store with `Content-Length`, `ETag` and **Range** support. Interrupted downloads resume (`curl -C -`), and DuckDB can read Parquet parts remotely.
-- **No transport re-encoding.** No file is ever compressed or decompressed in transit. Responses don't depend on `Accept-Encoding`, so agents don't need `curl --compressed`, and byte ranges always refer to the stored file. The file extension describes exactly what lands on disk: `.ndjson.gz` is gzip, while `.json` and `.parquet` files are stored and served as they are. Headers:
+Results leave Periscope as files in one way: `export_result` writes them to a target the caller names. Periscope serves no files, so there are no addresses of its own to protect, and what happens to the files afterwards (who may read them, how long they stay, versions) is the business of one service, Lighttable.
 
-  | File                            | `Content-Type`                   | Notes                                                                                                                                                                                                                                                                                                                                                                                                   |
-  | ------------------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-  | `*.ndjson.gz`                   | `application/gzip`               | **No** `Content-Encoding: gzip`. Otherwise clients and gateways would transparently decompress, and ranges would refer to the wrong representation.                                                                                                                                                                                                                                                     |
-  | `*.parquet`                     | `application/vnd.apache.parquet` |                                                                                                                                                                                                                                                                                                                                                                                                         |
-  | `files/…`                       | The blob's original content type | **Proxied from the source storage account**, not from the result store. Read-only GET/HEAD with Range, pinned by `If-Match: <etag>` or by version ID or snapshot. Returns `412`/`404` if the blob changed or was deleted after the query. For SFTP results, read from the server over a connection of the source, pinned to size and modification time, with the content type taken from the file name. For KIM results, proxied from KIM's Bytes API, pinned to the object version. For REST results, fetched again from the API through the wire guard; not pinned. |
-  | `manifest.json`, `index/….json` | `application/json`               | Plain, uncompressed JSON (small), so `jq` reads it directly                                                                                                                                                                                                                                                                                                                                             |
+**To an artifact**
+- **The link is everything.** The agent creates an artifact in Lighttable and passes its upload link. Periscope does not sign in at Lighttable and knows no account there. It asks for the limits and that the version is still empty (`GET <link>/manifest.json`), writes every file (`PUT <link>/files/<path>`) and completes the version with the number of files and bytes (`POST <link>/complete`). Before that last step nobody sees the version, so an export is there as a whole or not at all.
+- **Only to configured hosts.** The scheme, host and port of a link must be one of `PERISCOPE_ARTIFACT_HOSTS`, and its path exactly `/l/<token>`, without credentials, query or fragment. Periscope then calls the configured address, which may be one inside the network, and follows no redirect. An agent can thus not make Periscope send data, or a request, anywhere else.
+- **The link is a secret.** It is held in memory for as long as the export runs. It appears in no log, audit line, error or stored state; messages of Lighttable are passed on shortened, as plain text and without the token.
+- **Limits first.** Number of files, size of each file and total size are compared with Lighttable's limits before the first upload.
+- **Streamed and checked.** Files go out one after the other, from the store or the source straight into the request, and are never held as a whole. The size and SHA-256 of a part are compared with what was recorded when it was written, before its last bytes go out, so a part that is not whole never arrives as a file. What Lighttable says it stored is compared as well.
+- **Tried again** only where that can help: after `429`, `5xx` or a connection error, or when Lighttable neither takes data nor answers for 60 s. There are at most four attempts, with pauses of 1, 4 and 10 s, each reading the file anew. Any other answer ends the export, with Lighttable's reason.
 
-  All files carry `Cache-Control: private, no-store, no-transform`, so intermediaries neither cache nor re-encode them.
-- **Why a proxy and not SAS:** the result store stays private, every download is audited, and there's no SAS generation at all.
-- **Expiry:** after `PERISCOPE_RESULTS_RETENTION`, a storage lifecycle rule deletes the result and its status becomes `expired`.
+**To a directory** (stdio only)
+- The directory must be empty or not exist yet, and no file is ever overwritten. An export that fails removes what it wrote.
+
+**What goes out**
+- **Parts as stored.** `part-NNNN.parquet` or `part-NNNN.ndjson.gz`, never compressed or decompressed on the way. The extension says what a file is.
+- **`manifest.json`,** the agent's map of the files (below).
+- **Original files** under readable names, when the caller named them (§5.5), without a manifest.
+- **Nothing internal:** no job state, indexes or expiry, and no signed references of Periscope besides the `file` values in the rows themselves.
+
+**Expiry:** after `PERISCOPE_RESULTS_RETENTION`, the status of the result becomes `expired`, and the next sweep deletes it unless it is still being exported (§6.3). On Azure, a storage lifecycle rule deletes a day later what is left. It can no longer be exported. What was exported stays where it is.
 
 **Manifest** (`manifest.json`, Periscope's own format, versioned, public contract)
 
-The manifest is the same JSON document for every source type. It is the agent's map of the result: what the data looks like, where each row range lives, and how big each file is. Example for a Parquet result:
+The manifest is the same JSON document for every source type: what the data looks like, which rows each file holds, and how big it is. Example for a Parquet result:
 
 ```json
 {
     "version": 1,
-    "resultId": "r_Q81mZc…",
     "source": "erp",
     "status": "succeeded",
     "format": "parquet",
@@ -677,29 +717,25 @@ The manifest is the same JSON document for every source type. It is the agent's 
             "rowStart": 0,
             "rowCount": 1850112,
             "bytes": 101873620,
-            "sha256": "…",
-            "index": "index/part-0000.json"
+            "sha256": "…"
         },
         {
             "path": "part-0001.parquet",
             "rowStart": 1850112,
             "rowCount": 1849870,
             "bytes": 101790447,
-            "sha256": "…",
-            "index": "index/part-0001.json"
+            "sha256": "…"
         },
         {
             "path": "part-0002.parquet",
             "rowStart": 3699982,
             "rowCount": 1510466,
             "bytes": 83450136,
-            "sha256": "…",
-            "index": "index/part-0002.json"
+            "sha256": "…"
         }
     ],
     "createdAt": "2026-10-22T14:03:11Z",
-    "completedAt": "2026-10-22T14:11:02Z",
-    "expiresAt": "2026-10-23T14:11:02Z"
+    "completedAt": "2026-10-22T14:11:02Z"
 }
 ```
 
@@ -708,61 +744,8 @@ The manifest is the same JSON document for every source type. It is the agent's 
   - **NDJSON:** `format` is `ndjson`, `compression` is `gzip`, and parts are `part-NNNN.ndjson.gz`.
   - **Parquet:** `compression` is absent (Parquet compresses internally).
   - Everything else is identical.
-- **While the query runs,** `status` is `running` and `files` grows as parts complete, so agents can start downloading early. A part is listed only once it is complete and its checksum is final.
-- **For blob results,** `files` lists the listing parts, and the manifest adds `blobCount` and `blobBytes` (the total size of the referenced blobs). The listing rows reference the blob contents under `files/…`. SFTP results carry the same two fields for the listed files, KIM results for their offloaded contents.
-
-**Indexes** (`index/part-NNNN.json`, one per part, same envelope for every format)
-
-Each index splits its part into **blocks**, each with a row range and byte range. What a block is depends on the format.
-
-NDJSON (`unit: gzip-member`):
-
-```json
-{
-  "version": 1,
-  "file": "part-0000.ndjson.gz",
-  "unit": "gzip-member",
-  "columns": ["rowStart", "rowCount", "byteOffset", "byteLength"],
-  "blocks": [[0, 10000, 0, 196233], [10000, 10000, 196233, 201877], …]
-}
-```
-
-Each block is a complete gzip member, so any byte range covering whole blocks decompresses on its own:
-
-```bash
-# rows 10000–19999 of part 0, without downloading the part
-curl -fsS -r 196233-398109 "$B/part-0000.ndjson.gz" | zcat
-```
-
-Parquet (`unit: row-group`), with column statistics:
-
-```json
-{
-  "version": 1,
-  "file": "part-0000.parquet",
-  "unit": "row-group",
-  "columns": ["rowStart", "rowCount", "byteOffset", "byteLength"],
-  "blocks": [[0, 50000, 4, 2711093], [50000, 50000, 2711097, 2698411], …],
-  "stats": {
-    "order_id":   { "min": 100001,                 "max": 1950112,                "nullCount": 0 },
-    "amount":     { "min": "0.00",                 "max": "98412.50",             "nullCount": 1204 },
-    "created_at": { "min": "2024-01-02T00:00:00Z", "max": "2024-07-30T23:59:58Z", "nullCount": 0 }
-  }
-}
-```
-
-- **Row groups** list where each row group starts, by row and by byte. Unlike gzip members, a row-group byte range is **not** readable on its own: Parquet needs the file's footer. Agents read Parquet with a Parquet reader. DuckDB can read the part remotely and fetch only the footer and the needed column chunks. The block list mainly maps rows to row groups and shows their sizes.
-- **`stats`** are per-part minimum, maximum and null count for scalar, orderable columns: numbers, dates, timestamps, and strings truncated to 64 characters. They are computed while writing, because the Parquet writer collects them for the footer anyway. Agents can use them to pick the parts they need **before downloading anything**, e.g. only parts whose `created_at` range overlaps a period:
-
-  ```bash
-  curl -fsS "$M" | jq -r '.files[].index' | while read i; do
-    curl -fsS "$B/$i" | jq -r 'select(.stats.created_at.max >= "2024-06-01") | .file'
-  done
-  ```
-
-  Row-group-level statistics stay in the Parquet footer, where Parquet readers already use them for pruning.
-
-Text files (`unit: lines`, `index/files/<name>.json`): the same envelope, with `lineStart`, `lineCount`, `byteOffset` and `byteLength` per chunk of 1,000 lines. Blob contents stay unchanged in the source, so for uncompressed text a chunk is read directly from the source by its byte range.
+- **For a query that did not succeed,** `status` is `failed` or `cancelled`, `files` lists the parts written until then, `rowCount` counts the rows in them, and `error` says why.
+- **For blob results,** `files` lists the listing parts, and the manifest adds `blobCount` and `blobBytes` (the total size of the referenced blobs). The blobs themselves are not in the export; their `file` values in the listing are for `export_result` with `files`. SFTP results carry the same two fields for the listed files, KIM results for their offloaded contents.
 
 ---
 
@@ -772,7 +755,7 @@ Text files (`unit: lines`, `index/files/<name>.json`): the same envelope, with `
 
 **Principle.** Read-only must hold **even when the credential can write**: a shared database user, a database admin, a Cosmos or Storage account key. Read-only credentials are welcome as an extra layer where they are easy to set up, but the guarantee never relies on them. Every layer **fails closed**: anything that is not understood is rejected.
 
-**Scope of the guarantee:** Periscope never writes to a **source**. It does write results to its **own result store**. That happens through a separate client with its own permission scope (§7.4), which can't reach sources, while sources can't be configured to point at the store.
+**Scope of the guarantee:** Periscope never writes to a **source**. It does write results to its **own result store**. That happens through a separate client with its own permission scope (§7.4), which can't reach sources, while sources can't be configured to point at the store. And an export writes to the one artifact or local directory its caller named, through a client that reaches only the configured artifact hosts and has no credential of any source (§6.4).
 
 The source types fall into three categories.
 
@@ -1024,7 +1007,7 @@ MCP clients send the MCP URL as the RFC 8707 `resource` parameter, as the MCP sp
   - optionally `azp` against an allowlist of known client IDs
 - **Applications.** An application may sign in as itself (client credentials, workload identity, a managed identity), so a service can use Periscope without a user's sign-in. It requests `<client ID>/.default` and needs the app role, which an administrator assigns to its service principal; scopes are what users delegate, so it has none. Such a token is recognised by `sub` = `oid`, an `azp` and no `scp`.
 - **Audit.** Writes `oid`/`upn` into the audit log for every call; for an application, its object ID and client ID.
-- **No OAuth token issuance.** In this mode Periscope never issues OAuth tokens. It only signs download URLs (§6.4).
+- **No OAuth token issuance.** In this mode Periscope never issues OAuth tokens. It only signs the `file` references of rows (§6.1).
 
 **Entra setup**, one app registration per deployment (e.g. with the `azuread` Terraform provider). The order and exactness matter:
 
@@ -1054,8 +1037,8 @@ Entra has no Dynamic Client Registration and no Client ID Metadata Documents, so
 
 **Network.**
 - **The endpoints must be publicly reachable over IPv4** for claude.ai connectors and cloud sessions.
-- **Cloud downloads need an allowlist entry.** Connector traffic needs no allowlist, but downloads (`curl` from the sandbox) do: the Periscope hostname must be in the cloud environment's network access list (Custom access level). Otherwise the sandbox gets `403` with `x-deny-reason: host_not_allowed`.
-- **No IP allowlisting is planned.** Security rests on authentication (OAuth for `/mcp`) and on signed, expiring URLs (for `/r/…`). Operators who want an extra network layer can restrict `/mcp` at their gateway to Anthropic's published egress range (`160.79.104.0/21`) plus their own egress addresses. That is purely optional and not part of Periscope. An IP allowlist on the _claude.ai organization_ itself is a different feature: it breaks Anthropic-hosted cloud sessions.
+- **Periscope needs no entry in the network access list of a cloud environment,** because connector traffic does not go through the sandbox. Files are fetched into a sandbox from Lighttable, whose host needs the entry.
+- **No IP allowlisting is planned.** Security rests on authentication (OAuth for `/mcp`). Operators who want an extra network layer can restrict `/mcp` at their gateway to Anthropic's published egress range (`160.79.104.0/21`) plus their own egress addresses. That is purely optional and not part of Periscope. An IP allowlist on the _claude.ai organization_ itself is a different feature: it breaks Anthropic-hosted cloud sessions.
 
 #### Broker mode (`entra-broker`)
 
@@ -1071,7 +1054,7 @@ Periscope is the **authorization server** towards MCP clients and an ordinary **
 | Token | `/oauth/token` checks the client, the redirect URI and PKCE, then issues an **access token** (HS256 JWT, `typ` `at+jwt`, `aud` = the MCP URL, 1 h) and a **refresh token** (encrypted, bound to the client, carries the Entra refresh token, valid for the session length, 30 days by default) |
 | Refresh | Every refresh signs in at Entra again with the Entra refresh token and re-reads the roles. A disabled account, a revoked session or a removed app role ends the session at the next refresh, so within the access token lifetime. An Entra outage answers `temporarily_unavailable` (503), so clients keep their refresh token; only a refusal by Entra answers `invalid_grant` |
 
-**Keys and state.** All keys are derived (HKDF, one key per purpose) from `PERISCOPE_DOWNLOAD_SIGNING_KEY`; rotating it signs everybody out. Nothing is stored except a replay cache for authorization codes, which only has to outlive a code (2 minutes). Replicas behind a load balancer share everything else through the key.
+**Keys and state.** All keys are derived (HKDF, one key per purpose) from `PERISCOPE_SIGNING_KEY`; rotating it signs everybody out. Nothing is stored except a replay cache for authorization codes, which only has to outlive a code (2 minutes). Replicas behind a load balancer share everything else through the key.
 
 **Known limits of the stateless design:**
 - **Refresh tokens can't be revoked one by one.** A refreshed token doesn't invalidate its predecessor, so a leaked refresh token stays usable until the session ends. Every use still signs in at Entra, so disabling the account, revoking its sessions or removing the app role stops it within an hour; rotating the signing key stops all.
@@ -1083,16 +1066,16 @@ Periscope is the **authorization server** towards MCP clients and an ordinary **
 
 ### 7.3 Authorization
 
-- **The required role.** Every caller needs the app role `PERISCOPE_AUTH_REQUIRED_ROLE` (by default `Periscope.Reader`). It opens the server and every source that names no roles of its own, including downloads. A deployment that sets nothing else has this one role.
+- **The required role.** Every caller needs the app role `PERISCOPE_AUTH_REQUIRED_ROLE` (by default `Periscope.Reader`). It opens the server and every source that names no roles of its own. A deployment that sets nothing else has this one role.
 - **Roles per source.** A source may name app roles (`ROLES`); only a caller who holds one of them, besides the required role, may use it. Sources that name the same role form a group, and a source may belong to several.
   - To anyone else the source does not exist: its tool is not in their list of tools, and a call to it is answered exactly as a call to a tool that no source is named like.
   - Roles come from the token (`roles` claim) and are checked on every call. In broker mode they are re-read at every refresh, so a role taken away is gone within the access token lifetime.
   - Local callers (`stdio`, `PERISCOPE_AUTH_MODE=none`) have no roles and may use every source.
 - **Results follow their source.** A result is just the output of a read-only query, and anyone who may use the source could run the same query:
-  - `get_result`, `read_result` and `cancel_query` work for every caller who may use the result's source, whoever started the query. To anyone else the result answers `not_found`, like one that does not exist.
+  - `get_result`, `read_result`, `export_result` and `cancel_query` work for every caller who may use the result's source, whoever started the query. To anyone else the result answers `not_found`, like one that does not exist.
   - Result IDs can therefore be handed between agents and team members who share a source.
   - The internal job state records who created a result, and the audit log records every access.
-- **Download URLs** are bearer capabilities, because `curl` in a sandbox can't do OAuth. They are bound to one result and expire after `PERISCOPE_DOWNLOAD_URL_TTL`. They are only issued to callers who may use the result's source, and every download is audited with the user who issued the URL. A URL issued before a role was taken away stays valid until it expires. Rotating the signing key revokes all of them.
+- **Exports** need the same right as reading, checked when the export starts. The upload link of an artifact is a bearer capability its holder may fill; that the caller has it is all Periscope needs to know. Who may read the artifact is decided in Lighttable, so a role taken away in Periscope does not reach what was exported before.
 - **What the roles do not separate.** They decide who may ask Periscope, not what Periscope's identity can reach (trusted subsystem, §7.4). Where one credential reads more than one source shows, a query can leave its source:
   - **Log Analytics.** The identity usually reads several workspaces, and KQL names any of them (`workspace()`, `app()`, `resource()`), as well as Data Explorer clusters and Resource Graph (`adx()`, `cluster()`, `database()`, `arg()`). With `ALLOW_CROSS_RESOURCE=false` Periscope rejects a query that calls one of these functions, before it is sent. The check reads the query as KQL tokens (strings and comments apart, bracket-quoted names included) and rejects what it cannot read to the end. It does not see into functions saved in the workspace: a saved function that names another workspace still reaches it.
   - **SQL sources** reach other databases and schemas of their server as far as the login may. **Blob** sources reach every container the credential reads, **Cosmos** sources every database of the account. Sources of different audiences need credentials of their own there.
@@ -1121,10 +1104,10 @@ A source's tool reports the credential state, when it describes the source witho
 
 ### 7.5 Data protection and audit
 
-- **Audit log** as JSONL to stdout, collected by the platform's log pipeline. Every MCP call is logged, with timestamp, user (`oid`, `upn`), source, tool, query text, result ID, row count, bytes, duration and outcome. Guard rejections are logged with their reason, and so are **URL issuance and every download** (result, part, bytes, client IP). Result data is never logged. Every `query.start` is followed by a `query.end` with the status and, for a query that did not succeed, the error code: also after a cancellation, a timeout and a shutdown, and, written by a later sweep, for a query whose replica died (§6.3).
+- **Audit log** as JSONL to stdout, collected by the platform's log pipeline. Every MCP call is logged, with timestamp, user (`oid`, `upn`), source, tool, query text, result ID, row count, bytes, duration and outcome. Guard rejections are logged with their reason, and so is **every export** (`export.start` and `export.end`: result, original files, number of files, bytes, outcome, and the ID and version of the artifact or the directory). Result data and links are never logged. Every `query.start` is followed by a `query.end` with the status and, for a query that did not succeed, the error code: also after a cancellation, a timeout and a shutdown, and, written by a later sweep, for a query whose replica died (§6.3). The same holds for `export.start` and `export.end`.
 - **Errors to clients are summaries.** A driver or SDK error reaches the agent as its first line (at most 300 characters). Hostnames, request paths, headers and credential chains that follow go only to the operational log, together with the full error. The same holds for a source that failed to initialize: a call to its tool answers with the short reason and retries the source once its retry time (one minute) has passed.
-- **Results are data at rest.** Query results are a copy of source data in Periscope's private result store, encrypted at rest and deleted after `PERISCOPE_RESULTS_RETENTION`. Blob contents and offloaded KIM contents are the exception: they are never copied, only referenced. Operators choose the retention to match their data-protection rules.
-- **Data leaves the network.** Windows go into LLM context, and downloads land in agent sandboxes. Access is therefore limited to the members of the app role. Connecting production or personal data is an explicit operator decision per deployment.
+- **Results are data at rest.** Query results are a copy of source data in Periscope's private result store, encrypted at rest and deleted after `PERISCOPE_RESULTS_RETENTION`. Blob contents and offloaded KIM contents are the exception: they are only referenced, and copied nowhere but into an export that names them. Operators choose the retention to match their data-protection rules.
+- **Data leaves the network.** Windows go into LLM context, and exports go to Lighttable and from there to agent sandboxes and people. Access is therefore limited to the members of the app role. Connecting production or personal data is an explicit operator decision per deployment.
 - **No table or column filters inside Periscope** for the data of a source. They would be easy to get around with views and functions. Where finer scoping is needed, it belongs in the database (grants). The one exception is what a Postgres server stores about credentials (§7.6): those relations are the server's own, few and known by name, and the grants that would close them are the ones a role that reads all data is given.
 
 ### 7.6 Credentials a Postgres server stores
@@ -1159,18 +1142,16 @@ A Postgres server keeps secrets in relations of its own: the options of user map
 ### 8.2 Reference deployment on Azure
 
 - **Container App:** in a Container Apps environment with VNet integration and internal ingress, single revision mode. Set **`minReplicas: 1`**, so scale-to-zero doesn't kill running queries. On shutdown, running jobs are marked `failed` with partial data.
-- **Result store:** a dedicated storage account with a private endpoint and no public access. One container, plus a lifecycle rule that deletes blobs after the retention period.
+- **Result store:** a dedicated storage account with a private endpoint and no public access. One container, plus a lifecycle rule as a safety net: it deletes blobs at least a day after the retention period, because it does not know which results are still being exported. Periscope itself deletes what has expired.
 - **User-assigned identity** with the role assignments from §7.4, plus `AcrPull` (if using a private registry) and _Key Vault Secrets User_ on each of its secrets (never on the whole vault).
 - **Entra app registration** (§7.2) with the group assignment.
-- **Key Vault secrets** for SQL credentials and the download signing key, referenced as Container App secrets.
+- **Key Vault secrets** for SQL credentials and the signing key, referenced as Container App secrets.
 - **Public gateway** with a verified custom domain in front of the internal ingress, e.g. Application Gateway or Front Door. Requirements:
-  - **No response buffering:** Streamable HTTP uses SSE and downloads stream. Azure API Management, for example, buffers by default.
-  - **Timeouts:** downloads transfer data continuously, so they only need a gateway timeout that doesn't cap the _total_ response time. Range resume covers interruptions anyway. **Idle timeouts can be short (about 10 s).** No Periscope endpoint keeps a connection open without sending data for longer than that:
-    - `get_result` waits at most 10 s.
+  - **No response buffering:** Streamable HTTP uses SSE. Azure API Management, for example, buffers by default.
+  - **Idle timeouts can be short (about 10 s).** No Periscope endpoint keeps a connection open without sending data for longer than that:
+    - `get_result` and `export_result` wait at most 10 s.
     - MCP runs in stateless Streamable HTTP mode without the standalone server-to-client SSE stream (`GET /mcp` returns 405).
-  - **No compression or other transformation of `/r/…` responses.** Respect `no-transform`, or disable gateway compression for that path. The files are already compressed, and re-encoding would break byte ranges (§6.4).
-  - **No access logs with `/r/…` paths.** The path carries the download token, a bearer capability; anyone who can read such a log can download the result until the URL expires. Disable access logging for Periscope's host or drop the path. Periscope audits every download itself.
-- **Reachability:** sources are reached through private endpoints or VNet routing from the Container Apps environment.
+- **Reachability:** sources are reached through private endpoints or VNet routing from the Container Apps environment, and so is Lighttable where it has an address inside the network.
 
 ### 8.3 Terraform module
 
@@ -1178,7 +1159,7 @@ A reusable module in this repository (`terraform/`). It takes a `sources` list, 
 - the identity and role assignments
 - the app registration with its app roles (`Periscope.Reader`, and one per entry of `source_roles`) and their assignments
 - the result storage account with its lifecycle rule
-- the download signing key in Key Vault
+- the signing key in Key Vault
 - the Container App
 
 It outputs the internal FQDN for the gateway configuration.
@@ -1203,7 +1184,7 @@ It outputs the internal FQDN for the gateway configuration.
 | Area                | Choice                                                                                                                                                                                                                                                                     | Notes                                                                                                                                                                                              |
 | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Runtime and tooling | Node.js 24 LTS, TypeScript (strict), pnpm, Biome, `node:test`, Testcontainers                                                                                                                                                                                              |                                                                                                                                                                                                    |
-| HTTP                | Express 5                                                                                                                                                                                                                                                                  | One server for `/mcp` and `/r/…`. The MCP SDK's Streamable HTTP transport plugs in without adapters. Range responses are a few lines of our own code.                                              |
+| HTTP                | Express 5                                                                                                                                                                                                                                                                  | One server for `/mcp`, the sign-in endpoints and `/healthz`. The MCP SDK's Streamable HTTP transport plugs in without adapters.                                              |
 | MCP                 | `@modelcontextprotocol/server`, `/express`, `/node` (v2 SDK)                                                                                                                                                                                                               | Stateless Streamable HTTP (2025 and 2026 protocol revisions), and stdio. Bearer validation uses the SDK's `requireBearerAuth` with our Entra verifier on `jose`.                                   |
 | Validation          | `zod`                                                                                                                                                                                                                                                                      | Configuration and tool schemas                                                                                                                                                                     |
 | Sources             | `pg` with `pg-cursor`, `oracledb` (thin), `mssql` (on `tedious`, pinned and patched), `mysql2` (pinned), `@azure/cosmos`, `@azure/storage-blob`, the Log Analytics and Resource Graph REST query APIs, KIM's HTTP API and `rest` sources via `undici`'s `fetch` (no SDK; the package instead of Node's bundled copy, so each source's client can carry its own limits, §6.3), `@redis/client` (pinned, with `@redis/entraid`), `ssh2` (pinned; the SFTP client on top is Periscope's own), `@azure/identity` | The Redis wire guard patches the client's RESP encoder, and the SSH wire guard replaces methods of the library's protocol object, so both versions are pinned and covered by tests. The MySQL session relies on what `mysql2` announces to the server when it connects, so that version is pinned too. A small patch to `tedious` returns `decimal`/`numeric` and `money` values as exact strings. |
@@ -1238,12 +1219,13 @@ src/
   index.ts                 CLI entry: transport selection, --env-file
   config/                  env discovery, zod schema per type
   auth/                    PRM endpoint, JWT validation, role checks; broker (authorization server in front of Entra)
-  tools/                   the tool of each source and the three for results
-  results/                 job runner, manifest, schema inference, result store (azureblob, filesystem)
-    writers/               Parquet (row groups + page index), block-gzip NDJSON (+ block index),
-                           file copy (+ line index for text)
-    readers/               window reader: index/footer lookup, ranged reads, LRU cache
-  download/                HTTP endpoints, URL signing, Range, headers
+  tools/                   the tool of each source and the four for results
+  results/                 job runner, manifest, schema inference,
+                           block-gzip NDJSON (+ block index), window reader, line windows of text files
+    parquet/               writer (row groups + page index) in a worker, reader
+    store/                 the result store: azureblob, filesystem
+  exports/                 export job, its state in the result store, what goes out (parts and manifest, original files)
+  artifacts/               where exports go: artifact hosts and links, upload through a link, local directory
   core/                    limits, truncation, audit, errors
   sources/
     adapter.ts             read-only source interface: describe, validate, stream
@@ -1266,12 +1248,12 @@ src/
     sftp/                  adapter, reading SFTP client with its request check, session on a file tree
 terraform/                 reference deployment module
 test/
-  unit/                    config, guards, manifest, windows, URL signing
+  unit/                    config, guards, manifest, windows, tools, exports, upload links (against a mock of Lighttable)
   guard-corpus/            attack corpus + property-based lexer fuzzing
-  integration/             testcontainers per type, end-to-end query → read → download
+  integration/             testcontainers per type, end-to-end query → read → export
 ```
 
-Each source adapter implements just three operations: `describe`, `validate` (synchronous guard) and `stream` (an async iterator of rows or files). Everything else (jobs, parts, schema inference, windows and downloads) is generic in `results/` and `download/`.
+Each source adapter implements just three operations: `describe`, `validate` (synchronous guard) and `stream` (an async iterator of rows or files). Everything else (jobs, parts, schema inference, windows, exports) is generic in `results/` and `exports/`.
 
 ---
 
@@ -1321,20 +1303,20 @@ Each source adapter implements just three operations: `describe`, `validate` (sy
   - no write-capable SDK calls in source adapter code
   - no imports of the result store writer from `sources/`
 
-**Results and downloads.**
-- End to end: a query through the source's tool → `read_result` while running → `get_result` → download → checksum.
-- Range requests, resume after interruption, DuckDB reading Parquet parts over HTTP.
-- **Manifest and indexes:** relative paths resolve correctly (including blob names that need percent-encoding); every listed gzip block, fetched alone by Range, decompresses to exactly `rowCount` rows; Parquet index row groups and stats match the file footer and the actual data; a manifest read during a running query only lists complete parts; `state.json` is never served.
+**Results and exports.**
+- End to end: a query through the source's tool → `read_result` while running → `get_result` → `export_result` → checksums.
+- **Exports,** against a mock of Lighttable's upload links: whole results with their manifest and original files with their names; links of another host, port, scheme or form; the internal address; redirects; `403`, `404`, `409` and `413` with the reason passed on; `429`, `503` and lost connections tried again with the whole file, and given up after four attempts; a service that stalls or answers nonsense; a source that is slow, breaks off or has changed; limits before the first upload; a link that already holds files or that something else fills at the same time; a completion whose answer is lost; a store that does not take the outcome at first; cancelling in every phase; a result that has expired; two instances on one store, one following and cancelling what the other runs, and one dying; a shutdown. No link or token in any log, audit line, answer or stored file. Directories: new, empty, not empty, and nothing overwritten.
+- **Size of parts:** with the default size no part exceeds 30 MB, for large batches of rows that cannot be compressed.
+- **Manifest and indexes:** every gzip block of an index, read alone, decompresses to exactly its `rowCount` rows; a manifest read during a running query only lists complete parts; the exported manifest holds nothing internal.
 - **Block-gzip compatibility:** multi-block `.ndjson.gz` parts read completely and identically with `zcat`, `gzip -d`, Python `gzip`, pandas and DuckDB `read_json`. This guards against readers that stop after the first gzip member.
 - **Window reads** at every boundary: first and last row of a block, a row group, a part; windows spanning blocks and parts; rows larger than the block size; column projection on Parquet. Plus a check that a typical window costs one ranged read.
-- **No transport re-encoding:** downloads through the reference gateway arrive byte-identical (checksum) with and without `Accept-Encoding`.
 - Parquet type mapping: a round trip per source type covering every supported column type, including the edge cases (unconstrained decimals, time zones, JSON, vectors, LOBs), checked with DuckDB and pyarrow as readers.
-- URL tampering and expiry.
-- Roles per source, with three callers and two sources end to end: a caller without the role does not have the source's tool, is answered as for a tool that does not exist when they call it, and gets `not_found` for a result of that source from `get_result`, `read_result` and `cancel_query`; a caller with one of several roles gets everything; a source without roles stays open to all.
+- `file` references that were tampered with or belong to another result.
+- Roles per source, with three callers and two sources end to end: a caller without the role does not have the source's tool, is answered as for a tool that does not exist when they call it, and gets `not_found` for a result of that source from every tool for results; a caller with one of several roles gets everything; a source without roles stays open to all.
 - The Log Analytics check for queries that stay in their workspace: each cross-resource function, in every spelling (case, blanks, bracket-quoted), and the same words in strings, comments and column names, which pass.
-- SFTP: globs and prefixes, a directory of 3,000 entries read in pages, names with umlauts and spaces, line windows and ranged reads of files, a file changed after the query (`412`), links, the depth and entry limits, a wrong host key, sign-in by password and by an encrypted key, old algorithms only on request, and a cancelled query whose connection is gone at the server.
+- SFTP: globs and prefixes, a directory of 3,000 entries read in pages, names with umlauts and spaces, line windows and ranged reads of files, a file changed after the query, links, the depth and entry limits, a wrong host key, sign-in by password and by an encrypted key, old algorithms only on request, and a cancelled query whose connection is gone at the server.
 - MySQL and MariaDB, on each tested server: every column type without loss (64-bit and unsigned integers, decimals of 38 and 65 digits, `BIT`, `TIME` beyond a day, `latin1` text, emoji, binary), dates no calendar has, parameters with quotes and backslashes under both escape modes, describing, a cancelled and a timed-out statement that is gone from the server's process list, a connection given back after an abort, and TLS that is required, verified and never fallen back from. Through an SSH server: a database that has no address outside the network it shares with the SSH server, TLS to it inside the tunnel, a cancelled statement, a wrong host key, and no SSH connection left at the server afterwards.
-- Blob references: download and line windows of an unchanged blob; a blob changed or deleted after the query returns `412`/`404`; references to versions and snapshots stay valid; line index built on first use.
+- Blob references: contents and line windows of an unchanged blob, empty ones included; a blob changed or deleted after the query fails with `precondition_failed` or `not_found`; references to versions and snapshots stay valid; line index built on first use.
 - Cancellation; a replica dying mid-job (heartbeat expiry → `failed`, stored and audited by the next sweep).
 - **Queries that do not come back:** sources whose client neither answers nor reacts to the abort (the job still ends at once as `cancelled`, `timeout` or, on shutdown, `internal`, each with its `query.end`); a stand-in for the Cosmos gateway that answers with empty pages, `429`, `410` after a split, or not at all (cross-partition `GROUP BY` stays complete, a partition range that is gone fails the query instead of being asked again, and nothing reaches the account after a cancellation); SQL queries aborted before their stream is read (the connection goes back to the pool); and an export that does not keep its batches in memory.
 - Log Analytics time-window splitting; Resource Graph paging, throttling and cut-off results; Cosmos RU throttling.
@@ -1349,7 +1331,7 @@ Each source adapter implements just three operations: `describe`, `validate` (sy
 
 All of §1–§10 is implemented. Instead of a spike, targeted experiments settled the technical questions before the build (Parquet streaming and exact decimals, Cosmos and Blob wire guards, block-gzip compatibility, Postgres, Oracle and SQL Server write paths, MySQL and MariaDB session modes and function resolution, the Redis client guard, the MCP v2 server). Their findings are reflected above.
 
-Every source is tested against a real database or emulator with write-capable credentials (`test/integration`): Postgres (`pgvector/pgvector:pg17`), Oracle (Free 23ai locally on ARM64, XE 21 in CI), SQL Server (Azure SQL Edge locally on ARM64, SQL Server 2022 in CI), MySQL 8.0 and 8.4 and MariaDB 10.6 and 11.8 (MySQL 5.7 in CI), the Cosmos DB emulator, Azurite, Redis 8, OpenSSH 10 (SFTP), and mocks of the Log Analytics and Resource Graph query APIs, the KIM HTTP API and a REST API. An end-to-end test runs the real process with Entra-style tokens from a local issuer, the MCP client, downloads and stdio mode.
+Every source is tested against a real database or emulator with write-capable credentials (`test/integration`): Postgres (`pgvector/pgvector:pg17`), Oracle (Free 23ai locally on ARM64, XE 21 in CI), SQL Server (Azure SQL Edge locally on ARM64, SQL Server 2022 in CI), MySQL 8.0 and 8.4 and MariaDB 10.6 and 11.8 (MySQL 5.7 in CI), the Cosmos DB emulator, Azurite, Redis 8, OpenSSH 10 (SFTP), and mocks of the Log Analytics and Resource Graph query APIs, the KIM HTTP API and a REST API. An end-to-end test runs the real process with Entra-style tokens from a local issuer, the MCP client, exports to a mock of Lighttable and stdio mode.
 
 The KIM adapter was also verified once against a real local kim-server with a synthetic stage: paging 1,200 records and objects, typed anchors, withheld and offloaded nodes, and file ranges.
 
@@ -1362,18 +1344,19 @@ What remains is verification in a real deployment (§12).
 **To verify at deployment**
 
 1. **Entra end to end.** Sign-in with local Claude Code and with the claude.ai connector, in direct mode (path-qualified App ID URI on a verified domain, fully qualified scope, v2 tokens) and in broker mode, including a reconnect and a scheduled cloud task. Broker mode is tested against an Entra stand-in and the official MCP client SDK; a sign-in against a real tenant is still to be done.
-2. **Gateway behaviour** for SSE on `/mcp` and long downloads (no buffering, no compression, no total-duration cap).
+2. **Gateway behaviour** for SSE on `/mcp` (no buffering).
+3. **Exports to a deployed Lighttable,** over its internal address and through its gateway, with a file near the size limit.
 
 **Design**
 
-3. `explain` for Oracle uses `DBMS_XPLAN.DISPLAY_CURSOR`, which needs access to `V$SQL_PLAN`, `V$SQL` and `V$SESSION`. A fallback without those privileges would be `EXPLAIN PLAN` into the session-private `PLAN_TABLE` inside the read-only transaction, if Oracle allows it there; to be checked on the target database.
+4. `explain` for Oracle uses `DBMS_XPLAN.DISPLAY_CURSOR`, which needs access to `V$SQL_PLAN`, `V$SQL` and `V$SESSION`. A fallback without those privileges would be `EXPLAIN PLAN` into the session-private `PLAN_TABLE` inside the read-only transaction, if Oracle allows it there; to be checked on the target database.
 
 **Decided**
 - Result retention: 24 hours (`PT24H`).
 - Results are shared: access follows source permissions, not the user who started the query (§7.3).
 - One deployment can serve audiences that differ per source: a source names app roles, and only their holders see it and its results. Without such roles a deployment behaves as with the one role it always had. A Log Analytics source can be confined to its own workspace (§7.3).
 - One result format per source type, with no format option: Parquet (ZSTD) for Postgres, Oracle, SQL Server, MySQL and Log Analytics; gzip-compressed NDJSON for Cosmos, Resource Graph, Redis, KIM, REST, and blob and file listings (§6.1).
-- Blob contents are referenced, never copied. Listing rows point to the source blobs, which Periscope serves read-only from the source, pinned to the ETag (or version or snapshot) at query time (§6.1, §6.4).
+- Blob contents are referenced, never copied. Listing rows point to the source blobs, which Periscope reads from the source, pinned to the ETag (or version or snapshot) at query time (§6.1).
 - Redis is a source type: read-only command allowlist, `SCAN` with optional values as key export, a client guard on every wire command, and optional replica reads (§7.1).
 - REST is a source type: one HTTP request per query, an operator-declared allowlist checked on every request that leaves the process, and one optional script module that signs in, pages and shapes responses. Binary responses are referenced and fetched again on read (§6.1, §7.1).
 - A `rest` source can sign in as Periscope's managed identity: one token for one scope, added after the script ran, sent only to the configured origins. Scripts cannot request tokens of the identity (§7.1 C).
@@ -1381,11 +1364,11 @@ What remains is verification in a real deployment (§12).
 - What a Postgres server stores about credentials is closed by Periscope itself, not left to the grants of the role: system relations are open by a reviewed list, and views and functions that lead to the closed ones are blocked (§7.6).
 - MySQL and MariaDB are a source type: a connection per query in a session the server holds to reading, a strict statement filter, and a function list that the server itself confirms name by name; stored functions only by allowlist (§7.1 B). A source can reach its database through an SSH server, over SSH connections that can open that one connection and nothing else.
 - KIM is a source type: one node or record query over its HTTP API, paged by Periscope at one pinned snapshot, offloaded contents referenced like blobs, a wire allowlist in the only HTTP client, and a query check (§6.1, §7.1).
-- Compression at rest, files served exactly as stored. NDJSON is block-compressed gzip (independent ~1 MiB members) with a block index, and Parquet uses row groups and the page index. Windows cost one ranged read, and downloads need no transport compression (§6.2, §6.4).
-- One download URL per result: `get_result` returns only the manifest URL. The manifest lists files and block indexes by relative path, and everything except internal job state is downloadable (§6.4).
-- Manifest and indexes are Periscope's own format-independent JSON. Every part has an index (gzip members or row groups). Parquet indexes add per-part column statistics, and the Parquet schema shows each column's stored type (§6.4).
-- No IP allowlisting. Security rests on OAuth and signed, expiring download URLs; gateway IP restrictions are an optional operator add-on (§7.2).
-- Idle waits are short. `get_result` waits at most 10 s, and gateway idle timeouts of about 10 s are fine. Downloads only need a timeout that doesn't cap the total transfer time (§5.3, §8.2).
+- Compression at rest, files exported exactly as stored. NDJSON is block-compressed gzip (independent ~1 MiB members) with a block index, and Parquet uses row groups and the page index. Windows cost one ranged read (§6.2, §6.4).
+- Periscope serves no files. Results leave through `export_result` only: into an artifact of a configured Lighttable by its upload link, or locally into a directory. Access to files, their lifetime and their versions are rules of one service (§6.4).
+- The exported manifest is Periscope's own format-independent JSON, and shows each column's stored type. Indexes and job state are internal (§6.2, §6.4).
+- No IP allowlisting. Security rests on OAuth; gateway IP restrictions are an optional operator add-on (§7.2).
+- Idle waits are short. `get_result` and `export_result` wait at most 10 s, and gateway idle timeouts of about 10 s are fine (§5.3, §8.2).
 - Users sign in with Entra ID v2. Directly (`entra`) where the host is on a verified domain; otherwise through Periscope's broker (`entra-broker`), because no Claude client can change the `resource` parameter that Entra matches against the Application ID URI (§7.2).
 - Unattended cloud agents use claude.ai connectors (scheduled tasks and API-triggered runs) and act as the user who owns them (§7.2).
 - TypeScript on Node.js 24. Parquet is written with `hyparquet-writer` in a worker thread per part and read with `hyparquet`; exact decimals are read by stripping the DECIMAL annotation from the footer metadata and formatting the raw unscaled values (§9.1).

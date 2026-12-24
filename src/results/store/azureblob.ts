@@ -12,7 +12,8 @@ const isNotFound = (error: unknown): boolean => error instanceof RestError && er
 
 /**
  * Result store on Azure Blob Storage. Uses Periscope's own storage account with
- * read-write access to a single container. Retention is enforced by a lifecycle rule.
+ * read-write access to a single container. Expired results are deleted by the sweep; a
+ * lifecycle rule deletes later what is left.
  */
 export class AzureBlobResultStore implements ResultStore {
     readonly kind = 'azureblob' as const;
@@ -38,6 +39,20 @@ export class AzureBlobResultStore implements ResultStore {
         await this.#container.getBlockBlobClient(path).uploadData(data, {
             blobHTTPHeaders: { blobContentType: contentType },
         });
+    }
+
+    async replace(path: string, body: Buffer | string, contentType: string, etag: string): Promise<boolean> {
+        const data = typeof body === 'string' ? Buffer.from(body) : body;
+        try {
+            await this.#container.getBlockBlobClient(path).upload(data, data.length, {
+                blobHTTPHeaders: { blobContentType: contentType },
+                conditions: { ifMatch: etag },
+            });
+            return true;
+        } catch (error) {
+            if (isNotFound(error) || (error instanceof RestError && error.statusCode === 412)) return false;
+            throw error;
+        }
     }
 
     async get(path: string): Promise<Buffer | undefined> {
@@ -138,6 +153,15 @@ export class AzureBlobResultStore implements ResultStore {
                 await Promise.allSettled(inFlight);
             },
         };
+    }
+
+    async list(directory: string): Promise<string[]> {
+        const prefix = `${directory}/`;
+        const names: string[] = [];
+        for await (const item of this.#container.listBlobsByHierarchy('/', { prefix })) {
+            if (item.kind === 'blob') names.push(item.name.slice(prefix.length));
+        }
+        return names;
     }
 
     async *listResults(): AsyncIterable<string> {

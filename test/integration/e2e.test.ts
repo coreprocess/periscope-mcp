@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -14,6 +14,7 @@ import { parquetMetadata, parquetReadObjects } from 'hyparquet';
 import { type CryptoKey, exportJWK, generateKeyPair, SignJWT } from 'jose';
 import pg from 'pg';
 import { GenericContainer, type StartedTestContainer, Wait } from 'testcontainers';
+import { type LighttableMock, startLighttable } from '../helpers/lighttable.ts';
 
 const TENANT = '11111111-2222-3333-4444-555555555555';
 const APP_ID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
@@ -35,6 +36,7 @@ const text = (result: unknown): Record<string, unknown> => {
 describe('end to end (http + entra auth, stdio)', () => {
     let container: StartedTestContainer;
     let jwks: Server;
+    let lighttable: LighttableMock;
     let jwksUrl: string;
     let privateKey: CryptoKey;
     let periscope: ChildProcess;
@@ -90,6 +92,7 @@ describe('end to end (http + entra auth, stdio)', () => {
         await new Promise<void>((resolve) => jwks.listen(0, '127.0.0.1', resolve));
         jwksUrl = `http://127.0.0.1:${(jwks.address() as AddressInfo).port}/keys`;
 
+        lighttable = await startLighttable();
         dir = await mkdtemp(join(tmpdir(), 'periscope-e2e-'));
         const port = await freePort();
         base = `http://127.0.0.1:${port}`;
@@ -121,7 +124,8 @@ describe('end to end (http + entra auth, stdio)', () => {
                 PERISCOPE_RESULTS_STORE: 'filesystem',
                 PERISCOPE_RESULTS_DIR: join(dir, 'http'),
                 PERISCOPE_RESULTS_PART_BYTES: '50000',
-                PERISCOPE_DOWNLOAD_SIGNING_KEY: 'e2e-signing-key-that-is-long-enough-123',
+                PERISCOPE_ARTIFACT_HOSTS: lighttable.origin,
+                PERISCOPE_SIGNING_KEY: 'e2e-signing-key-that-is-long-enough-123',
                 PERISCOPE_AUDIT_LOG: join(dir, 'audit.log'),
                 PERISCOPE_LOG_LEVEL: 'warn',
             },
@@ -140,6 +144,7 @@ describe('end to end (http + entra auth, stdio)', () => {
     after(async () => {
         periscope?.kill('SIGTERM');
         jwks?.close();
+        await lighttable?.stop();
         await container?.stop();
         await rm(dir, { recursive: true, force: true });
     });
@@ -203,12 +208,22 @@ describe('end to end (http + entra auth, stdio)', () => {
         assert.equal(await status({ ...application, scp: 'Other.Scope' }), 403);
     });
 
-    it('runs the full flow: the source as a tool, describe, query, get_result, read_result, download', async () => {
+    it('runs the full flow: the source as a tool, describe, query, get_result, read_result, export_result', async () => {
         const client = await connect(await mint());
         const tools = await client.listTools();
         // the source is a tool of its own name; one the caller may not use is no tool
-        assert.deepEqual(tools.tools.map((t) => t.name).sort(), ['cancel_query', 'get_result', 'read_result', 'shop']);
-        assert.ok(tools.tools.every((t) => t.annotations?.readOnlyHint === true));
+        assert.deepEqual(tools.tools.map((t) => t.name).sort(), [
+            'cancel_query',
+            'export_result',
+            'get_result',
+            'read_result',
+            'shop',
+        ]);
+        // only an export writes something, and that not to a source
+        assert.deepEqual(
+            tools.tools.filter((t) => t.annotations?.readOnlyHint !== true).map((t) => t.name),
+            ['export_result']
+        );
         const shop = tools.tools.find((t) => t.name === 'shop');
         assert.match(shop?.description ?? '', /A postgres source, queried in: PostgreSQL SQL/);
 
@@ -241,9 +256,10 @@ describe('end to end (http + entra auth, stdio)', () => {
         }
         assert.equal(result.status, 'succeeded', JSON.stringify(result.error));
         assert.equal(result.rowCount, 20000);
-        const download = result.download as { manifestUrl: string; fileCount: number; bytes: number; format: string };
-        assert.equal(download.format, 'parquet');
-        assert.ok(download.fileCount >= 2);
+        const content = result.content as { fileCount: number; bytes: number; format: string };
+        assert.equal(content.format, 'parquet');
+        assert.ok(content.fileCount >= 2);
+        assert.ok(!JSON.stringify(result).includes('http'), 'a result has no address of its own');
 
         const window = text(
             await client.callTool({ name: 'read_result', arguments: { resultId, offset: 9999, limit: 2 } })
@@ -253,39 +269,42 @@ describe('end to end (http + entra auth, stdio)', () => {
             [10001, 'item-10001', '5000.50'],
         ]);
 
-        const manifestResponse = await fetch(download.manifestUrl);
-        assert.equal(manifestResponse.status, 200);
-        assert.equal(manifestResponse.headers.get('content-encoding'), null);
-        assert.match(manifestResponse.headers.get('cache-control') ?? '', /no-transform/);
-        const manifest = (await manifestResponse.json()) as {
-            files: { path: string; sha256: string; rowCount: number; bytes: number }[];
+        const version = lighttable.upload();
+        const exported = text(
+            await client.callTool({ name: 'export_result', arguments: { resultId, link: version.link } })
+        );
+        assert.equal(exported.status, 'succeeded', JSON.stringify(exported));
+        assert.equal((exported.artifact as { id: string }).id, version.id);
+        assert.equal(version.files.size, content.fileCount + 1);
+        const manifest = JSON.parse((version.files.get('manifest.json') as Buffer).toString()) as {
+            rowCount: number;
+            schema: { columns: { name: string }[] };
+            files: { path: string; sha256: string }[];
         };
-        const root = download.manifestUrl.replace(/manifest\.json$/, '');
+        assert.equal(manifest.rowCount, 20000);
+        assert.deepEqual(
+            manifest.schema.columns.map((column) => column.name),
+            ['id', 'name', 'price']
+        );
         let rows = 0;
         for (const file of manifest.files) {
-            const response = await fetch(`${root}${file.path}`);
-            assert.equal(response.headers.get('content-type'), 'application/vnd.apache.parquet');
-            const bytes = Buffer.from(await response.arrayBuffer());
+            const bytes = version.files.get(file.path) as Buffer;
             assert.equal(createHash('sha256').update(bytes).digest('hex'), file.sha256);
-            const arrayBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+            const { buffer } = new Uint8Array(bytes);
             const objects = await parquetReadObjects({
-                file: arrayBuffer,
-                metadata: parquetMetadata(arrayBuffer),
+                file: buffer,
+                metadata: parquetMetadata(buffer),
                 compressors: { ZSTD: (input: Uint8Array) => new Uint8Array(zstdDecompressSync(input)) },
             });
             rows += objects.length;
         }
         assert.equal(rows, 20000);
+        assert.ok(!(await readFile(join(dir, 'audit.log'), 'utf8')).includes(version.token));
 
-        const first = manifest.files[0] as { path: string; bytes: number };
-        const ranged = await fetch(`${root}${first.path}`, { headers: { range: 'bytes=4-13' } });
-        assert.equal(ranged.status, 206);
-        assert.equal(ranged.headers.get('content-range'), `bytes 4-13/${first.bytes}`);
-        assert.equal((await ranged.arrayBuffer()).byteLength, 10);
-
-        const tampered = download.manifestUrl.replace(/\/r\/([^/]+)\.([^/]+)\//, '/r/$1.AAAA$2/');
-        assert.equal((await fetch(tampered)).status, 403);
-        assert.equal((await fetch(`${root}state.json`)).status, 404);
+        // nothing but the MCP endpoint, the metadata and the health check is reachable
+        for (const path of [`/r/${resultId}/manifest.json`, `/${resultId}/manifest.json`, '/results']) {
+            assert.equal((await fetch(`${base}${path}`)).status, 404, path);
+        }
         await client.close();
     });
 
@@ -296,7 +315,7 @@ describe('end to end (http + entra auth, stdio)', () => {
         const sourcesOf = async (client: Client): Promise<string[]> =>
             (await client.listTools()).tools
                 .map((tool) => tool.name)
-                .filter((name) => !['get_result', 'read_result', 'cancel_query'].includes(name));
+                .filter((name) => !['get_result', 'read_result', 'export_result', 'cancel_query'].includes(name));
         const codeOf = async (client: Client, name: string, args: Record<string, unknown>): Promise<string> => {
             const result = await client.callTool({ name, arguments: args });
             return result.isError ? (text(result).error as { code: string }).code : 'ok';
@@ -335,6 +354,9 @@ describe('end to end (http + entra auth, stdio)', () => {
             assert.equal(await codeOf(reader, tool, { resultId }), 'not_found', tool);
             assert.equal(await codeOf(finance, tool, { resultId }), 'ok', tool);
         }
+        const { link } = lighttable.upload();
+        assert.equal(await codeOf(reader, 'export_result', { resultId, link }), 'not_found');
+        assert.equal(await codeOf(auditor, 'export_result', { resultId, link }), 'ok');
         const missing = await reader.callTool({
             name: 'get_result',
             arguments: { resultId: resultId.replace(/.$/, '0') },
@@ -351,7 +373,7 @@ describe('end to end (http + entra auth, stdio)', () => {
         await Promise.all([reader.close(), finance.close(), auditor.close()]);
     });
 
-    it('works over stdio with a local download endpoint', async () => {
+    it('works over stdio and exports to a local directory', async () => {
         const client = new Client({ name: 'e2e-stdio', version: '1.0.0' });
         await client.connect(
             new StdioClientTransport({
@@ -385,9 +407,18 @@ describe('end to end (http + entra auth, stdio)', () => {
                 );
             }
             assert.equal(result.status, 'succeeded', JSON.stringify(result.error));
-            const manifestUrl = (result.download as { manifestUrl: string }).manifestUrl;
-            assert.match(manifestUrl, /^http:\/\/127\.0\.0\.1:\d+\/r\//);
-            const manifest = (await (await fetch(manifestUrl)).json()) as { rowCount: number };
+            const directory = join(dir, 'export');
+            const exported = text(
+                await client.callTool({
+                    name: 'export_result',
+                    arguments: { resultId: started.resultId, directory },
+                })
+            );
+            assert.equal(exported.status, 'succeeded', JSON.stringify(exported));
+            assert.deepEqual((await readdir(directory)).sort(), ['manifest.json', 'part-0000.parquet']);
+            const manifest = JSON.parse(await readFile(join(directory, 'manifest.json'), 'utf8')) as {
+                rowCount: number;
+            };
             assert.equal(manifest.rowCount, 5);
         } finally {
             await client.close();

@@ -26,6 +26,13 @@ const MEDIA_TYPES: Record<string, string> = {
     gz: 'application/gzip',
 };
 
+/** The extension (`.pdf`) that says what a file is, for one whose name has none; empty for an unknown type. */
+export const extensionFor = (contentType: string): string => {
+    const mediaType = contentType.split(';', 1)[0]?.trim().toLowerCase();
+    const extension = Object.keys(MEDIA_TYPES).find((key) => MEDIA_TYPES[key] === mediaType);
+    return extension ? `.${extension}` : '';
+};
+
 /** The media type of a file known only by its name, for sources that store none: by extension, else binary. */
 export const mediaTypeOf = (name: string): string =>
     MEDIA_TYPES[/\.([a-z0-9]+)$/i.exec(name)?.[1]?.toLowerCase() ?? ''] ?? 'application/octet-stream';

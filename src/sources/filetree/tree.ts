@@ -137,8 +137,7 @@ export class FileTree {
         const lease = await this.#pool.acquire(limit);
         try {
             const file = await lease.session.open(reference.name);
-            const etag = pinOf(file);
-            if (reference.etag !== undefined && reference.etag !== etag) {
+            if (reference.etag !== undefined && reference.etag !== pinOf(file)) {
                 await file.close().catch(() => undefined);
                 throw new PeriscopeError(
                     'precondition_failed',
@@ -162,7 +161,6 @@ export class FileTree {
             return {
                 size: file.size,
                 contentType: mediaTypeOf(reference.name),
-                etag,
                 stream,
                 ...(range ? { range: { start, end: end - 1 } } : {}),
             };

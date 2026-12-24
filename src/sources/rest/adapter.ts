@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import type { Logger } from 'pino';
@@ -477,6 +476,8 @@ export class RestAdapter implements SourceAdapter, FileProvider {
         const response = await this.#send({ method: 'GET', url, headers, body: undefined }, signal);
         if (!response.ok) {
             await response.body?.cancel();
+            // an empty file has no range, not even the one that asks for its size
+            if (response.status === 416 && range?.offset === 0) return this.openFile(reference);
             if (response.status === 404 || response.status === 410) {
                 throw new PeriscopeError('not_found', 'The file no longer exists at the source');
             }
@@ -485,18 +486,23 @@ export class RestAdapter implements SourceAdapter, FileProvider {
             throw new PeriscopeError('source_error', `HTTP ${response.status} ${response.statusText}`.trim());
         }
         const contentType = mediaTypeOf(response) || 'application/octet-stream';
-        const etag =
-            response.headers.get('etag') ?? `"${createHash('sha256').update(url).digest('base64url').slice(0, 22)}"`;
         const body = response.body
             ? Readable.fromWeb(response.body as WebReadableStream<Uint8Array>)
             : Readable.from([] as Buffer[]);
         const partial = /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(response.headers.get('content-range') ?? '');
         if (response.status === 206 && partial) {
             const [, start, end, total] = partial as unknown as [string, string, string, string];
+            const known = total === '*' ? (reference.size ?? this.#countedSizes.get(url)) : Number(total);
+            if (known === undefined && range) {
+                // the whole file tells its size, or is counted
+                body.destroy();
+                const whole = await this.openFile(reference);
+                whole.stream.destroy();
+                return this.openFile({ ...reference, size: whole.size }, range);
+            }
             return {
-                size: total === '*' ? (reference.size ?? Number(end) + 1) : Number(total),
+                size: known ?? Number(end) + 1,
                 contentType,
-                etag,
                 stream: body,
                 range: { start: Number(start), end: Number(end) },
             };
@@ -524,12 +530,11 @@ export class RestAdapter implements SourceAdapter, FileProvider {
                       exactly(body, size, () => this.#countedSizes.delete(url))
                   )
                 : body;
-        if (!range) return { size, contentType, etag, stream };
+        if (!range) return { size, contentType, stream };
         const end = Math.min(range.offset + Math.max(range.length, 1), size);
         return {
             size,
             contentType,
-            etag,
             stream: over(stream, sliceStream(stream, range.offset, end - range.offset)),
             range: { start: range.offset, end: end - 1 },
         };

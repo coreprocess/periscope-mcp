@@ -2,6 +2,7 @@ import type { Config } from '../config/env.ts';
 import type { SourceConfig } from '../config/sources.ts';
 import type { Loggers } from '../core/logger.ts';
 import type { Signer } from '../core/signing.ts';
+import type { ExportService } from '../exports/service.ts';
 import type { Caller, ResultService } from '../results/service.ts';
 import type { SourceRegistry } from '../sources/registry.ts';
 
@@ -9,11 +10,10 @@ import type { SourceRegistry } from '../sources/registry.ts';
 export interface ToolContext {
     config: Config;
     service: ResultService;
+    exports: ExportService;
     registry: SourceRegistry;
     signer: Signer;
     loggers: Loggers;
-    /** Base URL for download links; may be resolved after the HTTP listener starts. */
-    publicUrl: () => string;
 }
 
 /** Callers without a token (stdio, or http with auth disabled on localhost) hold every role. */
@@ -26,15 +26,3 @@ export const LOCAL_CALLER: Caller = { oid: 'local', name: 'local user', roles: n
  */
 export const mayUse = (caller: Caller, source: SourceConfig): boolean =>
     source.roles.length === 0 || caller.roles.has('*') || source.roles.some((role) => caller.roles.has(role));
-
-/** Signed, expiring base URL for one result: `<public>/r/<token>`. */
-export const downloadBase = (
-    context: ToolContext,
-    caller: Caller,
-    resultId: string,
-    resultExpiresAt: string
-): { base: string; expiresAt: string } => {
-    const expires = Math.min(Date.now() + context.config.download.urlTtlMs, Date.parse(resultExpiresAt));
-    const token = context.signer.signToken({ r: resultId, u: caller.oid, e: Math.floor(expires / 1000) });
-    return { base: `${context.publicUrl()}/r/${token}`, expiresAt: new Date(expires).toISOString() };
-};

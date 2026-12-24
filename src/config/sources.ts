@@ -51,7 +51,12 @@ const roles = list.refine(
 );
 
 /** The tools for results. A source is a tool of its own name, so none may be named like one of them. */
-export const RESULT_TOOLS = { get: 'get_result', read: 'read_result', cancel: 'cancel_query' } as const;
+export const RESULT_TOOLS = {
+    get: 'get_result',
+    read: 'read_result',
+    export: 'export_result',
+    cancel: 'cancel_query',
+} as const;
 const RESULT_TOOL_NAMES: string[] = Object.values(RESULT_TOOLS);
 
 const common = {

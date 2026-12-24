@@ -538,12 +538,19 @@ describe('global configuration', () => {
         );
     });
 
+    it('leaves expired results to the sweep, with the lifecycle rule of the Terraform module a day behind', () => {
+        const module = readFileSync(new URL('../../terraform/main.tf', import.meta.url), 'utf8');
+        assert.match(module, /PERISCOPE_RESULTS_RETENTION\s+= "P\$\{var\.results_retention_days\}D"/);
+        assert.match(module, /delete_after_days_since_creation_greater_than = var\.results_retention_days \+ 1\n/);
+    });
+
     it('defaults to stdio without auth and a filesystem store', () => {
         const config = loadConfig({});
         assert.equal(config.transport, 'stdio');
         assert.equal(config.auth.mode, 'none');
         assert.equal(config.results.store, 'filesystem');
         assert.equal(config.results.retentionMs, 24 * 3_600_000);
+        assert.equal(config.results.partBytes, 16 * 1024 * 1024);
         assert.equal(config.auditLog, 'stderr');
     });
 
@@ -567,7 +574,19 @@ describe('global configuration', () => {
                     PERISCOPE_PUBLIC_URL: 'https://p.example.com',
                     PERISCOPE_RESULTS_ACCOUNT_URL: 'https://a.blob.core.windows.net',
                 }),
-            /PERISCOPE_DOWNLOAD_SIGNING_KEY/
+            /PERISCOPE_SIGNING_KEY/
+        );
+    });
+
+    it('reads the hosts of artifacts, and names a wrong one', () => {
+        assert.deepEqual(loadConfig({}).artifactHosts, []);
+        const value = 'https://lighttable.example.com=http://lighttable.internal:8080';
+        assert.deepEqual(loadConfig({ PERISCOPE_ARTIFACT_HOSTS: value }).artifactHosts, [
+            { publicOrigin: 'https://lighttable.example.com', origin: 'http://lighttable.internal:8080' },
+        ]);
+        expectConfigError(
+            () => loadConfig({ PERISCOPE_ARTIFACT_HOSTS: 'http://lighttable.example.com' }),
+            /PERISCOPE_ARTIFACT_HOSTS.*must use https/
         );
     });
 
@@ -579,7 +598,7 @@ describe('global configuration', () => {
             PERISCOPE_AUTH_CLIENT_ID: 'c',
             PERISCOPE_PUBLIC_URL: 'https://p.example.com',
             PERISCOPE_RESULTS_ACCOUNT_URL: 'https://a.blob.core.windows.net',
-            PERISCOPE_DOWNLOAD_SIGNING_KEY: 'k'.repeat(32),
+            PERISCOPE_SIGNING_KEY: 'k'.repeat(32),
         };
         expectConfigError(() => loadConfig(base), /PERISCOPE_AUTH_CLIENT_ASSERTION_FILE/);
         const federated = loadConfig({ ...base, AZURE_FEDERATED_TOKEN_FILE: '/var/run/token' });
@@ -607,10 +626,10 @@ describe('global configuration', () => {
                 }),
             /PERISCOPE_PUBLIC_URL/
         );
-        const { PERISCOPE_DOWNLOAD_SIGNING_KEY: _key, ...withoutKey } = base;
+        const { PERISCOPE_SIGNING_KEY: _key, ...withoutKey } = base;
         expectConfigError(
             () => loadConfig({ ...withoutKey, PERISCOPE_AUTH_CLIENT_SECRET: 's' }),
-            /PERISCOPE_DOWNLOAD_SIGNING_KEY/
+            /PERISCOPE_SIGNING_KEY/
         );
         expectConfigError(
             () =>

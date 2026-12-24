@@ -51,7 +51,7 @@ export class SftpAdapter implements SourceAdapter, FileProvider {
             dialectHints: [
                 "Query is a glob: '**' matches across '/', '*' and '?' within one path segment; no wildcard means prefix.",
                 "Examples: 'inbound/partner-a/*.csv', 'outbound/**/*.xml', 'archive/2026-' (everything whose path starts so).",
-                'Rows are files, directories and links: path, name, kind, size, modified. Each file has a `file` path: read text/images with read_result(file=…), download other files.',
+                'Rows are files, directories and links: path, name, kind, size, modified. Each file has a `file` path: read text and images with read_result(file=…), export other files with export_result(files=[…]), if you have that tool.',
                 `A query reads at most ${this.config.maxEntries} directory entries and goes at most ${this.config.maxDepth} levels deep; start from a deep directory rather than from the root.`,
                 'Links are followed only where they lead to something under the root. Without a query, this tool lists one directory level with entry counts.',
             ],

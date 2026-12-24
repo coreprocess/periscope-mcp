@@ -1,6 +1,6 @@
 /**
  * Error types that cross module boundaries. Every error that reaches an MCP client
- * or an HTTP response is a PeriscopeError with a stable code.
+ * is a PeriscopeError with a stable code.
  */
 
 export type ErrorCode =
@@ -16,6 +16,8 @@ export type ErrorCode =
     | 'timeout'
     | 'cancelled'
     | 'source_error'
+    | 'artifact_error'
+    | 'unconfirmed'
     | 'limit_exceeded'
     | 'internal';
 

@@ -90,12 +90,21 @@ variable "settings" {
 }
 
 variable "key_vault_id" {
-  description = "Key Vault for the download signing key and source secrets. The Periscope identity gets Key Vault Secrets User on each of these secrets, not on the vault."
+  description = "Key Vault for the signing key and source secrets. The Periscope identity gets Key Vault Secrets User on each of these secrets, not on the vault."
   type        = string
 }
 
+variable "artifact_hosts" {
+  description = <<-EOT
+    Lighttable hosts that export_result may write to: "https://lighttable.example.com", or with the address Periscope
+    calls instead, "https://lighttable.example.com=http://lighttable.internal:8080". Empty: no exports.
+  EOT
+  type        = list(string)
+  default     = []
+}
+
 variable "results_retention_days" {
-  description = "Days after which result files are deleted (lifecycle rule). Keep in sync with PERISCOPE_RESULTS_RETENTION."
+  description = "Days Periscope keeps results (PERISCOPE_RESULTS_RETENTION; do not set that in settings). The lifecycle rule of the storage account deletes what is left a day later."
   type        = number
   default     = 1
 }

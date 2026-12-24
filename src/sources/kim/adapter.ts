@@ -358,7 +358,6 @@ export class KimAdapter implements SourceAdapter {
         return {
             size,
             contentType,
-            etag: response.headers.get('etag') ?? '',
             stream: Readable.fromWeb(response.body as WebReadableStream<Uint8Array>),
             ...(contentRange ? { range: { start: Number(contentRange[1]), end: Number(contentRange[2]) } } : {}),
         };

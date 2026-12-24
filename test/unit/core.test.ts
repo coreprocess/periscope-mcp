@@ -10,7 +10,6 @@ import { nullLoggers } from '../../src/core/logger.ts';
 import { Signer } from '../../src/core/signing.ts';
 import { createTruncator, toJson } from '../../src/core/values.ts';
 import { decodeFileReference, encodeFileReference } from '../../src/results/files.ts';
-import { parseRange } from '../../src/server/download.ts';
 import type { SourceAdapter } from '../../src/sources/adapter.ts';
 import { SourceRegistry } from '../../src/sources/registry.ts';
 
@@ -61,14 +60,6 @@ describe('ids and signing', () => {
         assert.notEqual(id, newResultId());
     });
 
-    it('signs and verifies tokens and rejects tampering', () => {
-        const signer = new Signer(randomBytes(32));
-        const token = signer.signToken({ r: 'r_x', e: 1 });
-        assert.deepEqual(signer.verifyToken(token), { r: 'r_x', e: 1 });
-        assert.equal(signer.verifyToken(`${token}x`), undefined);
-        assert.equal(new Signer(randomBytes(32)).verifyToken(token), undefined);
-    });
-
     it('binds file references to one result', () => {
         const signer = new Signer(randomBytes(32));
         const reference = { container: 'docs', name: 'a dir/ü file.pdf', etag: '"0x8D1"' };
@@ -105,18 +96,6 @@ describe('values', () => {
         assert.equal(truncator.render(new Uint8Array(3)), '<binary 3 bytes>');
         assert.equal(truncator.render('abc'), 'abc');
         assert.equal(truncator.truncated, 3);
-    });
-});
-
-describe('download ranges', () => {
-    it('parses single byte ranges', () => {
-        assert.deepEqual(parseRange('bytes=0-9', 100), { start: 0, end: 9 });
-        assert.deepEqual(parseRange('bytes=90-', 100), { start: 90, end: 99 });
-        assert.deepEqual(parseRange('bytes=-10', 100), { start: 90, end: 99 });
-        assert.deepEqual(parseRange('bytes=50-500', 100), { start: 50, end: 99 });
-        assert.equal(parseRange('bytes=100-', 100), 'unsatisfiable');
-        assert.equal(parseRange('bytes=0-1,5-6', 100), undefined);
-        assert.equal(parseRange(undefined, 100), undefined);
     });
 });
 

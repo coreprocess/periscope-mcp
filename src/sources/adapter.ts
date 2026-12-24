@@ -5,7 +5,7 @@ import type { ParquetColumn } from '../results/parquet/columns.ts';
 
 /**
  * The read-only contract every source implements. Adapters only describe, validate
- * and stream; jobs, parts, windows and downloads are generic (concept §9.2).
+ * and stream; jobs, parts, windows and exports are generic (concept §9.2).
  */
 
 export type CredentialState = 'read-only verified' | 'unverified' | 'write-capable';
@@ -38,7 +38,7 @@ export interface ExecutionContext {
     log: Logger;
     /** Adds to the per-result cost statistics, e.g. `{ ru: 3.2 }`. */
     addCost(cost: Record<string, number>): void;
-    /** Builds the signed relative path (`files/…`) under which a referenced blob is served. */
+    /** Builds the signed relative path (`files/…`) under which a referenced blob is read. */
     fileReference(reference: FileReference): string;
 }
 
@@ -60,7 +60,7 @@ export interface DocumentStream {
 
 export type ResultStream = TabularStream | DocumentStream;
 
-/** Blob contents referenced by a result (`files/...`), served from the source. */
+/** Blob contents referenced by a result (`files/...`), read from the source. */
 export interface FileReference {
     container: string;
     name: string;
@@ -74,7 +74,6 @@ export interface FileReference {
 export interface FileContent {
     size: number;
     contentType: string;
-    etag: string;
     stream: Readable;
     range?: { start: number; end: number };
 }

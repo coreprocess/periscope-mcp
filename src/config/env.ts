@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
+import { type ArtifactHost, parseArtifactHosts } from '../artifacts/hosts.ts';
 import { parseIsoDuration } from '../core/duration.ts';
 import { PeriscopeError } from '../core/errors.ts';
 import { parseCertificates } from '../core/tls.ts';
@@ -51,7 +52,11 @@ export interface Config {
     publicUrl: string;
     auth: AuthConfig;
     results: ResultsConfig;
-    download: { urlTtlMs: number; signingKey: Buffer; signingKeyGenerated: boolean };
+    /** Signs references to original files and seals the OAuth tokens of entra-broker. */
+    signingKey: Buffer;
+    signingKeyGenerated: boolean;
+    /** Where results may be exported to by link; none: no export over http. */
+    artifactHosts: ArtifactHost[];
     read: { maxRows: number; maxBytes: number; maxValueChars: number };
     maxConcurrentQueriesPerUser: number;
     auditLog: string;
@@ -98,6 +103,14 @@ const certificatesVar = (env: Env, name: string): string[] => {
     if (raw === undefined || raw.trim() === '') return [];
     try {
         return parseCertificates(raw);
+    } catch (error) {
+        return fail(name, error instanceof Error ? error.message : String(error));
+    }
+};
+
+const artifactHostsVar = (env: Env, name: string): ArtifactHost[] => {
+    try {
+        return parseArtifactHosts(env[name] ?? '');
     } catch (error) {
         return fail(name, error instanceof Error ? error.message : String(error));
     }
@@ -167,7 +180,7 @@ const urlSchema = z.string().url();
 export const loadConfig = (env: Env = process.env): Config => {
     const transport = enumVar(env, 'PERISCOPE_TRANSPORT', ['stdio', 'http'] as const, 'stdio');
     const port = intVar(env, 'PERISCOPE_PORT', 8080, 0);
-    const host = env.PERISCOPE_HOST ?? (transport === 'http' ? '0.0.0.0' : '127.0.0.1');
+    const host = env.PERISCOPE_HOST ?? '0.0.0.0';
 
     const authMode = enumVar(
         env,
@@ -193,8 +206,8 @@ export const loadConfig = (env: Env = process.env): Config => {
                 'entra-broker needs a client assertion file, PERISCOPE_AUTH_ASSERTION_IDENTITY or PERISCOPE_AUTH_CLIENT_SECRET'
             );
         }
-        if (!env.PERISCOPE_DOWNLOAD_SIGNING_KEY) {
-            fail('PERISCOPE_DOWNLOAD_SIGNING_KEY', 'required for entra-broker auth (it also seals OAuth tokens)');
+        if (!env.PERISCOPE_SIGNING_KEY) {
+            fail('PERISCOPE_SIGNING_KEY', 'required for entra-broker auth (it seals the OAuth tokens)');
         }
         if (
             !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(env.PERISCOPE_AUTH_TENANT_ID ?? '')
@@ -230,12 +243,12 @@ export const loadConfig = (env: Env = process.env): Config => {
 
     let signingKey: Buffer;
     let signingKeyGenerated = false;
-    if (env.PERISCOPE_DOWNLOAD_SIGNING_KEY) {
-        signingKey = Buffer.from(env.PERISCOPE_DOWNLOAD_SIGNING_KEY, 'utf8');
-        if (signingKey.length < 32) fail('PERISCOPE_DOWNLOAD_SIGNING_KEY', 'must be at least 32 bytes');
+    if (env.PERISCOPE_SIGNING_KEY) {
+        signingKey = Buffer.from(env.PERISCOPE_SIGNING_KEY, 'utf8');
+        if (signingKey.length < 32) fail('PERISCOPE_SIGNING_KEY', 'must be at least 32 bytes');
     } else {
         if (transport === 'http' && store === 'azureblob') {
-            fail('PERISCOPE_DOWNLOAD_SIGNING_KEY', 'required when results are shared across replicas');
+            fail('PERISCOPE_SIGNING_KEY', 'required when results are shared across replicas');
         }
         signingKey = randomBytes(32);
         signingKeyGenerated = true;
@@ -272,13 +285,11 @@ export const loadConfig = (env: Env = process.env): Config => {
             container: env.PERISCOPE_RESULTS_CONTAINER ?? 'results',
             dir: env.PERISCOPE_RESULTS_DIR ?? './.periscope/results',
             retentionMs: durationVar(env, 'PERISCOPE_RESULTS_RETENTION', 'PT24H'),
-            partBytes: intVar(env, 'PERISCOPE_RESULTS_PART_BYTES', 100 * 1024 * 1024),
+            partBytes: intVar(env, 'PERISCOPE_RESULTS_PART_BYTES', 16 * 1024 * 1024),
         },
-        download: {
-            urlTtlMs: durationVar(env, 'PERISCOPE_DOWNLOAD_URL_TTL', 'PT1H'),
-            signingKey,
-            signingKeyGenerated,
-        },
+        signingKey,
+        signingKeyGenerated,
+        artifactHosts: artifactHostsVar(env, 'PERISCOPE_ARTIFACT_HOSTS'),
         read: {
             maxRows: intVar(env, 'PERISCOPE_READ_MAX_ROWS', 500),
             maxBytes: intVar(env, 'PERISCOPE_READ_MAX_BYTES', 65_536),

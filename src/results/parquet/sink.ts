@@ -1,9 +1,8 @@
 import { Worker } from 'node:worker_threads';
 import { PeriscopeError } from '../../core/errors.ts';
 import type { PartResult } from '../ndjson.ts';
-import type { ColumnStats } from '../types.ts';
 import type { ParquetColumn } from './columns.ts';
-import type { FromWorker, StoreDescriptor, ToWorker } from './protocol.ts';
+import { type FromWorker, ROW_SLICE_BYTES, type StoreDescriptor, type ToWorker } from './protocol.ts';
 
 const WORKER_URL = new URL(import.meta.url.endsWith('.ts') ? './worker.ts' : './worker.js', import.meta.url);
 const MAX_OUTSTANDING = 2;
@@ -15,6 +14,24 @@ const estimateBytes = (value: unknown): number => {
     if (Array.isArray(value)) return value.reduce((sum: number, v) => sum + estimateBytes(v), 4);
     return 8;
 };
+
+export interface RowSlice {
+    rows: unknown[][];
+    estimatedBytes: number;
+}
+
+/** Cuts a batch into slices small enough to close a part in between. */
+export function* sliceRows(batch: unknown[][]): Generator<RowSlice> {
+    let start = 0;
+    let estimatedBytes = 0;
+    for (let end = 1; end <= batch.length; end++) {
+        estimatedBytes += estimateBytes(batch[end - 1]);
+        if (estimatedBytes < ROW_SLICE_BYTES && end < batch.length) continue;
+        yield { rows: start === 0 && end === batch.length ? batch : batch.slice(start, end), estimatedBytes };
+        start = end;
+        estimatedBytes = 0;
+    }
+}
 
 /**
  * Main-thread handle for one Parquet part. Rows are handed to a worker thread in
@@ -80,16 +97,12 @@ export class ParquetPartWriter {
     }
 
     /** Adds row-major rows (one array of cell values per row). */
-    async add(rows: unknown[][]): Promise<void> {
-        if (rows.length === 0) return;
+    async add({ rows, estimatedBytes }: RowSlice): Promise<void> {
         const columns: unknown[][] = Array.from({ length: this.#columnCount }, () => new Array(rows.length));
-        let estimatedBytes = 0;
         for (let r = 0; r < rows.length; r++) {
             const row = rows[r] as unknown[];
             for (let c = 0; c < this.#columnCount; c++) {
-                const value = row[c] ?? null;
-                (columns[c] as unknown[])[r] = value;
-                estimatedBytes += estimateBytes(value);
+                (columns[c] as unknown[])[r] = row[c] ?? null;
             }
         }
         this.#rows += rows.length;
@@ -100,19 +113,13 @@ export class ParquetPartWriter {
         while (this.#outstanding.length >= MAX_OUTSTANDING) await this.#outstanding.shift();
     }
 
-    async finish(): Promise<PartResult & { stats: Record<string, ColumnStats> }> {
+    async finish(): Promise<PartResult> {
         await Promise.all(this.#outstanding.splice(0));
         const done = await this.#send({ type: 'finish' });
         await this.#worker.terminate();
         if (done.type !== 'done') throw new PeriscopeError('internal', 'Unexpected Parquet worker reply');
         this.#bytes = done.bytes;
-        return {
-            bytes: done.bytes,
-            sha256: done.sha256,
-            rowCount: done.rowCount,
-            blocks: done.blocks,
-            stats: done.stats,
-        };
+        return { bytes: done.bytes, sha256: done.sha256, rowCount: done.rowCount };
     }
 
     async abort(): Promise<void> {

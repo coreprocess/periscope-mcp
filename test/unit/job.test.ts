@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,6 +7,7 @@ import { after, before, describe, it } from 'node:test';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import { pino } from 'pino';
+import { loadConfig } from '../../src/config/env.ts';
 import type { SourceConfig } from '../../src/config/sources.ts';
 import { newResultId } from '../../src/core/ids.ts';
 import { createLoggers, nullLoggers } from '../../src/core/logger.ts';
@@ -106,6 +108,86 @@ describe('result jobs', () => {
                 ['text', 'string', 1],
             ]
         );
+    });
+
+    it('keeps every part below 30 MB, however large the batches are and however badly they compress', async () => {
+        const { partBytes } = loadConfig({}).results;
+        const byDefault = await createResultHarness({ partBytes });
+        const contents = (rows: number, bytes: number): Buffer[] =>
+            Array.from({ length: rows }, () => randomBytes(bytes));
+        // few large rows, which fill the first part long before it is due, and many small ones
+        const sizes = [
+            [1000, 40_000],
+            [1000, 40_000],
+            [5000, 5_000],
+            [5000, 5_000],
+        ] as const;
+        const streams: (() => ResultStream)[] = [
+            () => ({
+                format: 'parquet',
+                columns: [scalarColumn('content', 'binary', { sourceType: 'bytea' })],
+                batches: (async function* () {
+                    for (const [rows, bytes] of sizes) yield contents(rows, bytes).map((content) => [content]);
+                })(),
+            }),
+            () => ({
+                format: 'ndjson',
+                batches: (async function* () {
+                    for (const [rows, bytes] of sizes) {
+                        yield contents(rows, bytes).map((content) => ({ content: content.toString('base64') }));
+                    }
+                })(),
+            }),
+        ];
+        try {
+            for (const stream of streams) {
+                const resultId = await byDefault.run(new FakeAdapter(stream), 'q');
+                const { manifest } = await byDefault.service.snapshot(resultId);
+                assert.equal(manifest.status, 'succeeded', JSON.stringify(manifest.error));
+                assert.equal(manifest.rowCount, 12_000);
+                const sizesOfParts = manifest.files.map((part) => part.bytes);
+                assert.ok(Math.max(...sizesOfParts) <= 30_000_000, `${manifest.format}: ${sizesOfParts}`);
+                assert.ok(
+                    sizesOfParts.slice(0, -1).every((bytes) => bytes >= partBytes),
+                    `${manifest.format}: ${sizesOfParts}`
+                );
+            }
+        } finally {
+            await byDefault.dispose();
+        }
+    });
+
+    it('begins a new part before a large row that the open one has no room for', async () => {
+        const byDefault = await createResultHarness({ partBytes: loadConfig({}).results.partBytes });
+        const contents = [15_000_000, 18_000_000].map((bytes) => randomBytes(bytes));
+        const streams: ResultStream[] = [
+            {
+                format: 'parquet',
+                columns: [scalarColumn('content', 'binary', { sourceType: 'bytea' })],
+                batches: (async function* () {
+                    yield contents.map((content) => [content]);
+                })(),
+            },
+            {
+                format: 'ndjson',
+                batches: (async function* () {
+                    yield contents.map((content) => ({ content: content.toString('base64') }));
+                })(),
+            },
+        ];
+        try {
+            for (const stream of streams) {
+                const resultId = await byDefault.run(new FakeAdapter(() => stream), 'q');
+                const { manifest } = await byDefault.service.snapshot(resultId);
+                assert.equal(manifest.status, 'succeeded', JSON.stringify(manifest.error));
+                assert.deepEqual(
+                    manifest.files.map((part) => part.rowCount),
+                    [1, 1]
+                );
+            }
+        } finally {
+            await byDefault.dispose();
+        }
     });
 
     it('makes rows readable while the query is still running', async () => {
@@ -686,7 +768,7 @@ describe('result jobs', () => {
             store: new FilesystemResultStore(first.dir),
             storeDescriptor: { kind: 'filesystem', dir: first.dir },
             retentionMs: 3_600_000,
-            partBytes: 100 * 1024 * 1024,
+            partBytes: 16 * 1024 * 1024,
             maxConcurrentQueriesPerUser: 8,
             read: { maxRows: 500, maxBytes: 65_536, maxValueChars: 2000 },
             loggers: nullLoggers(),

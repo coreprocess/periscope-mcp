@@ -120,7 +120,10 @@ export const readFileWindow = async (options: {
     const name = reference.name;
     if (IMAGE_TYPES.has(head.contentType)) {
         if (head.size > MAX_IMAGE_BYTES) {
-            throw new PeriscopeError('too_large', `Image is ${head.size} bytes; download it instead`);
+            throw new PeriscopeError(
+                'too_large',
+                `Image is ${head.size} bytes, too large to read inline; it can only be exported (export_result with files)`
+            );
         }
         const content = await provider.openFile(reference);
         const data = await readAll(content.stream);
@@ -129,7 +132,7 @@ export const readFileWindow = async (options: {
     if (!isTextual(head.contentType, name)) {
         throw new PeriscopeError(
             'invalid_argument',
-            `'${name}' is binary (${head.contentType}); it can only be downloaded through the manifest URL`
+            `'${name}' is binary (${head.contentType}); it can only be exported (export_result with files)`
         );
     }
 

@@ -112,7 +112,7 @@ export class BlobAdapter implements SourceAdapter, FileProvider {
                 "Query is a glob: '**' matches across '/', '*' and '?' within one path segment; no wildcard means prefix.",
                 "Examples: 'invoices/2026/**/*.pdf', 'logs/app-*.log', 'exports/' (everything under a prefix).",
                 "options.tagFilter uses blob index tag syntax, e.g. \"status = 'open' AND year >= '2026'\".",
-                'Each row has a `file` path: read text/images with read_result(file=…), download other files.',
+                'Each row has a `file` path: read text and images with read_result(file=…), export other files with export_result(files=[…]), if you have that tool.',
             ],
             options: {
                 container: `string: container${this.config.container ? ` (default '${this.config.container}')` : ' (required unless tagFilter is used)'}`,
@@ -123,7 +123,7 @@ export class BlobAdapter implements SourceAdapter, FileProvider {
             readOnlyLayers: [
                 'only list and read operations implemented',
                 'wire guard: only GET/HEAD requests reach the network',
-                'downloads pinned to the ETag, version or snapshot listed by the query',
+                'contents pinned to the ETag, version or snapshot listed by the query',
             ],
             credential: this.#credential,
             credentialNote: this.#credentialNote,
@@ -230,11 +230,14 @@ export class BlobAdapter implements SourceAdapter, FileProvider {
             return {
                 size: total,
                 contentType: response.contentType ?? 'application/octet-stream',
-                etag: response.etag ?? reference.etag ?? '',
                 stream: response.readableStreamBody as Readable,
                 ...(range ? { range: { start, end } } : {}),
             };
         } catch (error) {
+            // an empty blob has no range, not even the one that asks for its size
+            if (range?.offset === 0 && error instanceof RestError && error.statusCode === 416) {
+                return this.openFile(reference);
+            }
             return mapRestError(error);
         }
     }

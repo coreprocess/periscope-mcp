@@ -6,12 +6,21 @@ import { unlessAborted } from '../core/abort.ts';
 import { type ErrorCode, PeriscopeError, toPeriscopeError } from '../core/errors.ts';
 import { toJson } from '../core/values.ts';
 import { VERSION } from '../core/version.ts';
+import type { ExportState } from '../exports/state.ts';
 import { readFileWindow } from '../results/file-window.ts';
 import { decodeFileReference } from '../results/files.ts';
 import { type Caller, MAX_WAIT_MS, type ResultSnapshot } from '../results/service.ts';
-import type { SourceAdapter } from '../sources/adapter.ts';
+import type { FileProvider, FileReference, SourceAdapter } from '../sources/adapter.ts';
 import { DESCRIBE_TIMEOUT_MS } from '../sources/common.ts';
-import { downloadBase, LOCAL_CALLER, mayUse, type ToolContext } from './context.ts';
+import { LOCAL_CALLER, mayUse, type ToolContext } from './context.ts';
+import {
+    describeExport,
+    describeExports,
+    exportDescription,
+    exportInputSchema,
+    exportTargetOf,
+    exportTargets,
+} from './export.ts';
 
 const SCHEMA_INLINE_COLUMNS = 200;
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
@@ -58,22 +67,29 @@ const sourceOfResult = async (context: ToolContext, caller: Caller, resultId: st
     return snapshot;
 };
 
-/** Shapes a snapshot into the `get_result` response (concept §5.3). */
-const describeResult = (context: ToolContext, caller: Caller, { manifest, state }: ResultSnapshot) => {
+/** The original files behind the `file` values of rows; one that does not belong to the result is unknown. */
+const filesOfResult = async (
+    context: ToolContext,
+    { manifest }: ResultSnapshot,
+    files: string[]
+): Promise<{ provider: FileProvider; references: FileReference[] }> => {
+    const adapter = await context.registry.get(manifest.source);
+    const references = files.map((file) => decodeFileReference(context.signer, manifest.resultId, file));
+    const known = references.filter((reference) => reference !== undefined);
+    if (!adapter.files || known.length < files.length) {
+        const unknown = files.find((_, i) => !adapter.files || !references[i]) ?? '';
+        throw new PeriscopeError(
+            'not_found',
+            `Unknown file for this result: '${unknown.slice(0, 200)}'. Pass the \`file\` value of a row verbatim`
+        );
+    }
+    return { provider: adapter.files, references: known };
+};
+
+/** Shapes a snapshot and the exports of the result into the `get_result` response (concept §5.3). */
+const describeResult = (context: ToolContext, { manifest, state }: ResultSnapshot, exports: ExportState[]) => {
     const availableRows = manifest.files.reduce((sum, part) => sum + part.rowCount, 0);
     const columns = manifest.schema.columns;
-    const download: Record<string, unknown> = {
-        format: manifest.format,
-        ...(manifest.compression ? { compression: manifest.compression } : {}),
-        fileCount: manifest.files.length,
-        bytes: manifest.bytes,
-        ...(manifest.blobCount !== undefined ? { blobCount: manifest.blobCount, blobBytes: manifest.blobBytes } : {}),
-    };
-    if (manifest.status !== 'expired') {
-        const { base, expiresAt } = downloadBase(context, caller, manifest.resultId, manifest.expiresAt);
-        download.manifestUrl = `${base}/manifest.json`;
-        download.urlExpiresAt = expiresAt;
-    }
     const active = manifest.status === 'running' || manifest.status === 'queued';
     return {
         resultId: manifest.resultId,
@@ -87,7 +103,16 @@ const describeResult = (context: ToolContext, caller: Caller, { manifest, state 
         schema: { columns: columns.slice(0, SCHEMA_INLINE_COLUMNS) },
         ...(columns.length > SCHEMA_INLINE_COLUMNS ? { schemaTruncated: true } : {}),
         window: context.config.read,
-        download,
+        content: {
+            format: manifest.format,
+            ...(manifest.compression ? { compression: manifest.compression } : {}),
+            fileCount: manifest.files.length,
+            bytes: manifest.bytes,
+            ...(manifest.blobCount !== undefined
+                ? { blobCount: manifest.blobCount, blobBytes: manifest.blobBytes }
+                : {}),
+        },
+        ...describeExports(exports),
         ...(active && state ? { progress: { ...state.progress, elapsedMs: state.stats.elapsedMs } } : {}),
         stats: state?.stats ?? null,
         ...(manifest.mayContainDuplicates ? { mayContainDuplicates: true } : {}),
@@ -155,12 +180,19 @@ const startQuery = async (
         return json({
             resultId,
             status: 'queued',
-            next: 'Call get_result (optionally with wait) for status, schema and download; read_result for rows.',
+            next:
+                'Call get_result (optionally with wait) for status, schema and size; read_result for rows' +
+                (canExport(context) ? '; export_result to work on a large result with your own tools.' : '.'),
         });
     } catch (error) {
         audit(context, caller, 'query', { source: source.name, query, rejected: toPeriscopeError(error).message });
         return failure(context, error);
     }
+};
+
+const canExport = ({ config }: ToolContext): boolean => {
+    const targets = exportTargets(config);
+    return targets.link || targets.directory;
 };
 
 /** What an agent reads before it uses a source's tool; fixed for a configuration, so that tool lists stay the same. */
@@ -179,19 +211,59 @@ const sourceToolDescription = (context: ToolContext, source: SourceConfig): stri
         .join(' ');
 };
 
+const registerExport = (server: McpServer, context: ToolContext, caller: Caller): void => {
+    server.registerTool(
+        RESULT_TOOLS.export,
+        {
+            title: 'Export a result as files',
+            description: exportDescription(context.config),
+            inputSchema: exportInputSchema(context.config),
+            // it reads the source and never changes it, but it does write files elsewhere
+            annotations: { ...READ_ONLY, readOnlyHint: false, idempotentHint: false },
+        },
+        async ({ resultId, link, directory, files }) => {
+            try {
+                const snapshot = await sourceOfResult(context, caller, resultId);
+                const target = exportTargetOf(context.config, { link, directory });
+                const exportId = await context.exports.start({
+                    manifest: snapshot.manifest,
+                    target,
+                    ...(files?.length ? { originals: await filesOfResult(context, snapshot, files) } : {}),
+                    caller,
+                });
+                audit(context, caller, RESULT_TOOLS.export, { resultId, exportId });
+                const state = await context.exports.get(resultId, exportId, MAX_WAIT_MS);
+                const described = { resultId, ...describeExport(state) };
+                if (state.error) return { isError: true, content: [{ type: 'text', text: toJson(described) }] };
+                if (state.status !== 'running') return json(described);
+                return json({
+                    ...described,
+                    next: 'The export goes on in the background. Call get_result with wait to see when it is done.',
+                });
+            } catch (error) {
+                return failure(context, error);
+            }
+        }
+    );
+};
+
 /**
  * The MCP server for one caller: a tool for each source the caller may use, named as the source, and the tools for
  * results. A source the caller may not use is no tool, so it does not exist for them (concept §7.3).
  */
 export const createMcpServer = (context: ToolContext, caller: Caller): McpServer => {
+    const exportable = canExport(context);
     const server = new McpServer(
         { name: 'periscope-mcp', version: VERSION },
         {
             instructions:
                 'Read-only access to data sources. Each source is a tool of its own, named as the source. Call it without arguments to ' +
                 'learn how to query the source and to see its top level, with path to drill down, and with query to start a query, ' +
-                'which returns a resultId; get_result reports status, schema and a manifest URL for downloading the full result; ' +
-                'read_result pages through it in context. Prefer downloading large results (curl, DuckDB, jq) over paging them into context.',
+                'which returns a resultId; get_result reports status, schema and size of the result. ' +
+                (exportable
+                    ? 'Read a small result with read_result, which pages through it in context. Export a large one with export_result ' +
+                      'and evaluate the files with your own tools (DuckDB, jq) instead of paging them into context.'
+                    : 'read_result pages through it in context; let the query filter and aggregate what would be too large to read.'),
         }
     );
 
@@ -242,8 +314,12 @@ export const createMcpServer = (context: ToolContext, caller: Caller): McpServer
         {
             title: 'Get result status and metadata',
             description:
-                'Status, progress, schema, row counts, window limits and download information (one manifest URL; all files are listed in the manifest). ' +
-                `Use wait (seconds, max ${MAX_WAIT_MS / 1000}) to wait for a status change.`,
+                'Status, progress, schema, row counts, window limits and the size of the result (content)' +
+                (exportable
+                    ? ', and the state of its exports: running with files and bytes so far, succeeded with artifact (id, version, address) ' +
+                      'or directory, or failed, cancelled or unconfirmed with the reason; the running or latest one first and in detail. '
+                    : '. ') +
+                `Use wait (seconds, max ${MAX_WAIT_MS / 1000}) to wait until the query${exportable ? ', or a running export,' : ''} ends.`,
             inputSchema: z.object({
                 resultId: z.string(),
                 wait: z
@@ -251,21 +327,19 @@ export const createMcpServer = (context: ToolContext, caller: Caller): McpServer
                     .min(0)
                     .max(MAX_WAIT_MS / 1000)
                     .optional()
-                    .describe('Seconds to wait for a status change'),
+                    .describe('Seconds to wait for a change of status'),
             }),
             annotations: READ_ONLY,
         },
         async ({ resultId, wait }) => {
             try {
                 await sourceOfResult(context, caller, resultId);
-                const snapshot = await context.service.snapshot(resultId, (wait ?? 0) * 1000);
-                const described = describeResult(context, caller, snapshot);
-                audit(context, caller, RESULT_TOOLS.get, {
-                    resultId,
-                    status: described.status,
-                    urlIssued: 'manifestUrl' in described.download,
-                });
-                return json(described);
+                const until = Date.now() + (wait ?? 0) * 1000;
+                const snapshot = await context.service.snapshot(resultId, until - Date.now());
+                // exports start only when the query has ended, so there is never a wait for both
+                const exports = await context.exports.list(resultId, Math.max(until - Date.now(), 0));
+                audit(context, caller, RESULT_TOOLS.get, { resultId, status: snapshot.manifest.status });
+                return json(describeResult(context, snapshot, exports));
             } catch (error) {
                 return failure(context, error);
             }
@@ -278,8 +352,8 @@ export const createMcpServer = (context: ToolContext, caller: Caller): McpServer
             title: 'Read a window of a result',
             description:
                 'Returns one window of a result inline: rows (offset, limit, optional columns), or for results that reference files the content of a ' +
-                'referenced text file by line range (file, lineOffset, lineLimit) or an image (file). Long values are truncated; downloads keep full values. ' +
-                "To download a referenced file, append its `file` value verbatim (already URL-encoded) to the manifest URL's directory.",
+                'referenced text file by line range (file, lineOffset, lineLimit) or an image (file). Long values are truncated' +
+                (exportable ? '; export_result writes full values, and referenced files of any type.' : '.'),
             inputSchema: z.object({
                 resultId: z.string(),
                 offset: z.number().int().min(0).optional(),
@@ -296,7 +370,7 @@ export const createMcpServer = (context: ToolContext, caller: Caller): McpServer
         },
         async ({ resultId, offset, limit, columns, file, lineOffset, lineLimit }) => {
             try {
-                const { manifest } = await sourceOfResult(context, caller, resultId);
+                const snapshot = await sourceOfResult(context, caller, resultId);
                 if (!file) {
                     const window = await context.service.readRows(resultId, offset ?? 0, limit ?? 100, columns);
                     audit(context, caller, RESULT_TOOLS.read, {
@@ -306,16 +380,14 @@ export const createMcpServer = (context: ToolContext, caller: Caller): McpServer
                     });
                     return json(window);
                 }
-                const adapter = await context.registry.get(manifest.source);
-                const reference = decodeFileReference(context.signer, resultId, file);
-                if (!adapter.files || !reference)
-                    throw toPeriscopeError(new Error('Unknown file for this result'), 'not_found');
+                const { provider, references } = await filesOfResult(context, snapshot, [file]);
+                const [reference] = references as [FileReference];
                 const window = await readFileWindow({
                     store: context.service.store,
                     resultId,
                     file,
                     reference,
-                    provider: adapter.files,
+                    provider,
                     lineOffset: lineOffset ?? 0,
                     lineLimit: Math.min(lineLimit ?? 200, 5000),
                     maxBytes: context.config.read.maxBytes,
@@ -336,11 +408,15 @@ export const createMcpServer = (context: ToolContext, caller: Caller): McpServer
         }
     );
 
+    if (exportable) registerExport(server, context, caller);
+
     server.registerTool(
         RESULT_TOOLS.cancel,
         {
-            title: 'Cancel a running query',
-            description: 'Stops a running query. Parts already written stay readable until the result expires.',
+            title: exportable ? 'Cancel a running query or export' : 'Cancel a running query',
+            description:
+                'Stops a running query; parts already written stay readable until the result expires.' +
+                (exportable ? ' If the query has ended, stops the exports of its result that are still running.' : ''),
             inputSchema: z.object({ resultId: z.string() }),
             annotations: { ...READ_ONLY, idempotentHint: true },
         },
@@ -348,8 +424,9 @@ export const createMcpServer = (context: ToolContext, caller: Caller): McpServer
             try {
                 await sourceOfResult(context, caller, resultId);
                 const snapshot = await context.service.cancel(resultId);
+                const exports = await context.exports.cancel(resultId);
                 audit(context, caller, RESULT_TOOLS.cancel, { resultId, status: snapshot.manifest.status });
-                return json(describeResult(context, caller, snapshot));
+                return json(describeResult(context, snapshot, exports));
             } catch (error) {
                 return failure(context, error);
             }

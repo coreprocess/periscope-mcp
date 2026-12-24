@@ -5,8 +5,9 @@ Periscope runs as one container per project and environment, next to the data so
 ## 1. Prerequisites
 
 - A Container Apps environment with VNet integration, from which the sources are reachable (private endpoints, delegated subnets, on-premises routes).
-- A public gateway with a **verified custom domain**, e.g. `https://periscope.example.com`, that forwards to the Container App's internal FQDN. Application Gateway and Front Door work. The gateway must not buffer or compress responses (`/mcp` uses server-sent events, downloads are stored compressed files with byte ranges) and must not cap the total duration of downloads. Idle timeouts of about 10 seconds are fine.
-- A Key Vault for the download signing key and source credentials.
+- A public gateway with a **verified custom domain**, e.g. `https://periscope.example.com`, that forwards to the Container App's internal FQDN. Application Gateway and Front Door work. The gateway must not buffer responses (`/mcp` uses server-sent events). Idle timeouts of about 10 seconds are fine.
+- For exports, a [Lighttable](https://github.com/coreprocess/lighttable) that Periscope can reach.
+- A Key Vault for the signing key and source credentials.
 - Permission to create Entra app registrations, and an Entra group for the people who may use Periscope.
 
 ## 2. Terraform
@@ -33,15 +34,17 @@ module "periscope" {
   ]
   cosmos_data_readers = [{ resource_group_name = "rg-app-tst", account_name = "cosmos-app-tst" }]
   readers             = [azuread_group.periscope_users.object_id]
+
+  artifact_hosts = ["https://lighttable.example.com"]
 }
 ```
 
 The module creates:
 
 - **A user-assigned identity for Periscope.** Don't reuse the application's own identity, which usually holds write roles.
-- **A private result storage account** with a lifecycle rule that deletes results after the retention period. The module creates the result container (Periscope expects it to exist), and the identity gets *Storage Blob Data Contributor* on that container only.
+- **A private result storage account** with a lifecycle rule that deletes a day after the retention period what Periscope has not deleted itself. The module creates the result container (Periscope expects it to exist), and the identity gets *Storage Blob Data Contributor* on that container only.
 - **The Entra app registration** described in step 3.
-- **The download signing key** in Key Vault.
+- **The signing key** in Key Vault, for file references.
 - **The Container App**, with a minimum of one replica, so running queries survive.
 
 Point the gateway at the `internal_fqdn` output.
@@ -101,7 +104,7 @@ One app registration per deployment:
    - Alternatively set `PERISCOPE_AUTH_CLIENT_SECRET`.
 4. **Grant admin consent** for `openid profile offline_access` (Microsoft Graph), so users aren't prompted.
 
-Set `PERISCOPE_AUTH=entra-broker`, `PERISCOPE_AUTH_TENANT_ID`, `PERISCOPE_AUTH_CLIENT_ID`, `PERISCOPE_PUBLIC_URL` and `PERISCOPE_DOWNLOAD_SIGNING_KEY` (it also seals the OAuth tokens).
+Set `PERISCOPE_AUTH=entra-broker`, `PERISCOPE_AUTH_TENANT_ID`, `PERISCOPE_AUTH_CLIENT_ID`, `PERISCOPE_PUBLIC_URL` and `PERISCOPE_SIGNING_KEY` (it seals the OAuth tokens).
 
 ## 4. Connect Claude
 
@@ -127,7 +130,11 @@ claude mcp add --transport http --client-id <client-id> --callback-port 8765 per
 
 **One tool per source.** Every source is a tool of its own, named as the source, so a client that switches tools on and off decides source by source what an agent reaches. A new source is a new tool: clients read the list of tools again when they connect, and where tools are off unless switched on, someone switches the new one on.
 
-**Downloads from cloud sessions.** Connector traffic needs no network allowlist, but `curl` downloads from the cloud sandbox do. Add the Periscope hostname to the cloud environment's allowed domains (custom network access).
+**Exports.** Agents take results out as files with `export_result`, which writes to an artifact in Lighttable ([configuration](configuration.md#exports)):
+
+- Set `PERISCOPE_ARTIFACT_HOSTS` (module: `artifact_hosts`) to Lighttable's public address. If Periscope reaches it under another address inside the network, add that one: `https://lighttable.example.com=http://lighttable.internal:8080`.
+- Allow Periscope's outbound connections to that address. Where a gateway in front of Lighttable limits the size of a request, Periscope's uploads need as much as Lighttable allows for one file; the internal address avoids the gateway.
+- Agents need Lighttable's tools as well, to create the artifact and to get its upload link. What they read in a sandbox comes from Lighttable: the network allowlist of a cloud environment needs Lighttable's host, not Periscope's.
 
 ## 5. Sources and credentials
 
@@ -154,9 +161,13 @@ A source's tool, called without arguments, shows the source's credential state (
 
 ## 6. Operations
 
-- **Audit log.** JSON lines on stdout (`stream: "audit"`), with one event per tool call, query start and end, and download. Result data is never logged.
-- **Retention.** Results expire after `PERISCOPE_RESULTS_RETENTION` (default 24 hours). The storage lifecycle rule deletes them, and their status becomes `expired`.
-- **Access logs.** Download URLs carry a bearer token in the path (`/r/<token>/…`). Do not let an ingress, gateway or proxy log those paths, e.g. `nginx.ingress.kubernetes.io/enable-access-log: "false"` on ingress-nginx; Periscope audits every download itself.
+- **Audit log.** JSON lines on stdout (`stream: "audit"`), with one event per tool call, per start and end of a query (`query.start`, `query.end`) and of an export (`export.start`, `export.end`: files, bytes, and the ID and version of the artifact or the directory). Neither result data nor the link of an export is ever logged.
+- **Retention.** Results expire after `PERISCOPE_RESULTS_RETENTION` (default 24 hours). Their status becomes `expired`, and Periscope deletes them with its next sweep (every ten minutes), except those that are still being exported. The storage lifecycle rule is only a safety net and has to run at least a day later; the Terraform module derives both from `results_retention_days`.
 - **Health.** `GET /healthz`.
-- **Update from a version with `list_sources`, `describe` and `query`.** These tools are gone; each source is a tool of its own (see [the concept](CONCEPT.md), §5). Change prompts, skills and tool settings that name them, and rename a source that is named `get_result`, `read_result` or `cancel_query`.
-- **Limits.** Per source, `MAX_QUERY_DURATION` and `MAX_RESULT_BYTES`; for Cosmos `MAX_RU_PER_SEC`; for Redis `MAX_OPS_PER_SEC`; per user, `PERISCOPE_MAX_CONCURRENT_QUERIES`.
+- **Update from a version with `list_sources`, `describe` and `query`.** These tools are gone; each source is a tool of its own (see [the concept](CONCEPT.md), §5). Change prompts, skills and tool settings that name them, and rename a source that is named `get_result`, `read_result`, `export_result` or `cancel_query`.
+- **Update from a version with downloads.** Periscope serves no files any more (`/r/…` is gone); results leave through `export_result`.
+  - Rename `PERISCOPE_DOWNLOAD_SIGNING_KEY` to `PERISCOPE_SIGNING_KEY` and keep its value: a new one signs everybody out in broker mode. The Terraform module renames the Key Vault secret from `<name>-download-signing-key` to `<name>-signing-key` and keeps the value.
+  - Remove `PERISCOPE_DOWNLOAD_URL_TTL`, and set `PERISCOPE_ARTIFACT_HOSTS`.
+  - Change prompts and skills that download with `curl` from `download.manifestUrl`; `get_result` now answers `content` (format, number of files, size) instead of `download`.
+  - Drop gateway rules that were only for `/r/…`: long responses, byte ranges, access logs switched off for those paths.
+- **Limits.** Per source, `MAX_QUERY_DURATION` and `MAX_RESULT_BYTES`; for Cosmos `MAX_RU_PER_SEC`; for Redis `MAX_OPS_PER_SEC`; per user, `PERISCOPE_MAX_CONCURRENT_QUERIES`, for queries and for exports.

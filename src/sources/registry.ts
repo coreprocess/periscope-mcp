@@ -105,7 +105,7 @@ export class SourceRegistry {
     /** Returns an initialized adapter, retrying initialization after a failure. */
     async get(name: string): Promise<SourceAdapter> {
         const entry = this.#entries.get(name);
-        // results outlive the configuration, so a download may name a source that is gone
+        // results outlive the configuration, so one may name a source that is gone
         if (!entry) throw new PeriscopeError('not_found', `Source '${name}' is not configured`);
         try {
             await this.#ready(entry);
