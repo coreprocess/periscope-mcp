@@ -478,6 +478,20 @@ describe('kim source (mock API)', () => {
         assert.equal(mock.queries.length, before);
     });
 
+    it('reads texts that are made to be read again and again in one pass', async () => {
+        const before = mock.queries.length;
+        const started = performance.now();
+        // a path of many names, each of which could start a URL, and one clause word again and again: each took
+        // most of a minute while the text was read anew from every name and the list of clauses copied for every word
+        await assert.rejects(adapter.validate(`select a${'.a'.repeat(160_000)}`, undefined, {}), QueryRejectedError);
+        await assert.rejects(adapter.validate(`at a${'.a'.repeat(160_000)}://b`, undefined, {}), QueryRejectedError);
+        await adapter.validate(`from ${orders()} ${'first 5 '.repeat(40_000)}`, undefined, {});
+        await adapter.validate(`from ${orders()} ${'where $.n == 1 '.repeat(20_000)}`, undefined, {});
+        const took = performance.now() - started;
+        assert.ok(took < 2000, `the four texts took ${took.toFixed(0)} ms`);
+        assert.equal(mock.queries.length, before);
+    });
+
     it('blocks every request outside the read allowlist on the wire', async () => {
         const client = new KimClient(config);
         for (const path of [

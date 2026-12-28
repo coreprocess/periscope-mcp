@@ -9,11 +9,18 @@ COPY patches ./patches
 # Production dependencies only, installed from scratch.
 FROM base AS deps
 RUN pnpm install --prod --frozen-lockfile --ignore-scripts
+# Of Microsoft's KQL parser only the two files stay that the Log Analytics guard loads (src/sources/loganalytics/kusto.ts).
+RUN find node_modules/.pnpm/@kusto+language-service-next@*/node_modules/@kusto/language-service-next -type f \
+        ! -name bridge.min.js ! -name Kusto.Language.Bridge.min.js ! -name package.json -delete
 
 FROM base AS build
 RUN pnpm install --frozen-lockfile --ignore-scripts
 COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
+COPY page ./page
+# what writes the notices of third-party software into the build (dist/THIRD-PARTY-NOTICES.txt)
+COPY scripts ./scripts
+COPY third-party ./third-party
 RUN pnpm build
 
 # Oracle Instant Client Basic Light for PERISCOPE_ORACLE_DRIVER=thick (Native Network Encryption), pinned by
@@ -53,7 +60,12 @@ COPY --from=oracle /opt/oracle/instantclient /opt/oracle/instantclient
 RUN echo /opt/oracle/instantclient > /etc/ld.so.conf.d/oracle-instantclient.conf && ldconfig
 COPY --from=deps --chown=node:node /app/package.json ./
 COPY --from=deps --chown=node:node /app/node_modules ./node_modules
+# the server, and beside it the licences of everything it runs with and of what the page is built from
+# (dist/THIRD-PARTY-NOTICES.txt)
 COPY --from=build --chown=node:node /app/dist ./dist
+COPY --chown=node:node LICENSE ./
+# the configuration page, one document that the server hands out (src/configuration/page.ts)
+COPY --from=build --chown=node:node /app/page/dist/index.html ./page/dist/index.html
 # numeric, so Kubernetes can verify runAsNonRoot (the official image's node user)
 USER 1000:1000
 EXPOSE 8080

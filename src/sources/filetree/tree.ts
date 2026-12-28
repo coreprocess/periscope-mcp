@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { PeriscopeError } from '../../core/errors.ts';
 import { compileFilter } from '../../core/glob.ts';
 import { mediaTypeOf } from '../../core/media.ts';
+import { inTurn } from '../../core/turns.ts';
 import type { DocumentStream, ExecutionContext, FileContent, FileReference, PreparedQuery } from '../adapter.ts';
 import { parseOptions } from '../common.ts';
 import { checkTreePath, compileTreePattern, type TreePattern } from './pattern.ts';
@@ -80,7 +81,7 @@ export class FileTree {
         const batches = async function* (): AsyncGenerator<unknown[]> {
             const lease = await pool.acquire(context.signal);
             try {
-                yield* walk(lease.session, pattern, limits, link);
+                yield* walk(lease.session, pattern, limits, link, context.signal);
             } finally {
                 lease.release();
             }
@@ -111,6 +112,7 @@ export class FileTree {
                         truncated = true;
                         break scan;
                     }
+                    await inTurn(signal);
                     if (!matches(entry.name)) continue;
                     const isDirectory = entry.kind === 'directory';
                     counts[isDirectory ? 'directories' : 'files']++;
@@ -189,7 +191,8 @@ async function* walk(
     session: TreeSession,
     pattern: TreePattern,
     limits: FileTreeLimits,
-    link: (target: { path: string; size: number; modified: number | undefined }) => string
+    link: (target: { path: string; size: number; modified: number | undefined }) => string,
+    signal: AbortSignal
 ): AsyncGenerator<unknown[]> {
     const start = await directoryOf(session, pattern.start);
     const pending: Directory[] = [{ path: pattern.start, real: start, linkedFrom: [] }];
@@ -214,6 +217,7 @@ async function* walk(
                 const rows: unknown[] = [];
                 for (const entry of page) {
                     const path = join(parent, entry.name);
+                    await inTurn(signal);
                     const listed = pattern.matches(path);
                     const entered = entry.addressable && pattern.enters(path);
                     if (!listed && !entered) continue;

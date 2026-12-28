@@ -229,6 +229,33 @@ describe('resource graph source', () => {
         assert.equal(mock.closed(), 1);
     });
 
+    it('follows no redirect: its token does not go where an answer points to', async () => {
+        let redirected = 0;
+        const redirecting = createServer((req, res) => {
+            redirected++;
+            // 307 keeps the method and the body, and a client that follows it would carry its token along
+            res.writeHead(307, { location: `${mock.url}${req.url}` }).end('{}');
+        });
+        await new Promise<void>((resolve) => redirecting.listen(0, '127.0.0.1', resolve));
+        const { port } = redirecting.address() as AddressInfo;
+        const count = mock.requests.length;
+        const pointed = new ResourceGraphAdapter(configFor(`http://127.0.0.1:${port}`), {
+            tokenProvider: async () => 'test-token',
+        });
+        await pointed.init(nullLoggers().log);
+        try {
+            await assert.rejects(pointed.describe('resources', undefined, noLimit));
+            const resultId = await harness.run(pointed, 'resources | project id');
+            assert.equal((await harness.service.snapshot(resultId)).manifest.status, 'failed');
+            assert.ok(redirected >= 2);
+            assert.equal(mock.requests.length, count);
+        } finally {
+            await pointed.close();
+            redirecting.close();
+            redirecting.closeAllConnections();
+        }
+    });
+
     it('blocks an endpoint with a path before anything is sent', async () => {
         const count = mock.requests.length;
         const guarded = new ResourceGraphAdapter(configFor(`${mock.url}/other`), {

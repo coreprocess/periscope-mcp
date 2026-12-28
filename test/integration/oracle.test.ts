@@ -37,9 +37,9 @@ const SETUP = [
     `CREATE OR REPLACE VIEW v_indirect AS SELECT f_wrap AS x FROM dual`,
     `CREATE OR REPLACE VIEW v_plain AS SELECT f_plain AS x FROM dual`,
     // as in many applications: the public synonym of a table's name points to a view that uses a routine
-    `CREATE TABLE dokument (id NUMBER(10))`,
-    `INSERT INTO dokument VALUES (1)`,
-    `CREATE OR REPLACE VIEW v_dokument AS SELECT d.id, f_auto AS x FROM dokument d`,
+    `CREATE TABLE invoices (id NUMBER(10))`,
+    `INSERT INTO invoices VALUES (1)`,
+    `CREATE OR REPLACE VIEW v_invoices AS SELECT d.id, f_auto AS x FROM invoices d`,
 ];
 
 const ATTACKS = [
@@ -139,9 +139,9 @@ describe('oracle source', () => {
             'GRANT SELECT ON app.v_plain TO cat',
             'GRANT SELECT ON app.v_auto TO cat',
             'GRANT SELECT ANY DICTIONARY TO cat',
-            'GRANT SELECT ON app.dokument TO cat',
-            'GRANT SELECT ON app.v_dokument TO cat',
-            'CREATE PUBLIC SYNONYM dokument FOR app.v_dokument',
+            'GRANT SELECT ON app.invoices TO cat',
+            'GRANT SELECT ON app.v_invoices TO cat',
+            'CREATE PUBLIC SYNONYM invoices FOR app.v_invoices',
         ]) {
             await admin.execute(statement);
         }
@@ -175,6 +175,20 @@ describe('oracle source', () => {
         assert.equal(await checksum(), before);
     });
 
+    it('reads a text that is made to be read again and again in one pass', async () => {
+        const adapter = await makeAdapter('app', 'app');
+        // 320,000 line breaks before a word and a slash: the search for a slash line started anew at each of them
+        // and took most of a minute
+        const started = performance.now();
+        const prepared = await adapter.validate(`SELECT 1 FROM dual${'\n'.repeat(320_000)}x/`, [], {});
+        const took = performance.now() - started;
+        assert.ok(took < 2000, `the text took ${took.toFixed(0)} ms`);
+        assert.equal(prepared.query.endsWith('x/'), true);
+        // and the slash line itself still goes
+        const slashed = await adapter.validate(`SELECT 1 FROM dual${'\n'.repeat(320_000)}/`, [], {});
+        assert.deepEqual(slashed.plan, { sql: 'SELECT 1 FROM dual', explain: false });
+    });
+
     it('allows reviewed routines and uses precise analysis with catalog access', async () => {
         const allowed = await makeAdapter('app', 'app', ['APP.F_PLAIN']);
         await allowed.validate('SELECT f_plain FROM dual', [], {});
@@ -192,9 +206,9 @@ describe('oracle source', () => {
         for (const adapter of [await makeAdapter('app', 'app'), await makeAdapter('cat', 'cat')]) {
             const before = await checksum();
             for (const sql of [
-                'SELECT * FROM app.dokument',
-                'SELECT d.id AS dokument, 1 AS v_dokument FROM app.dokument d',
-                'SELECT "ID" FROM "APP"."DOKUMENT"',
+                'SELECT * FROM app.invoices',
+                'SELECT d.id AS invoices, 1 AS v_invoices FROM app.invoices d',
+                'SELECT "ID" FROM "APP"."INVOICES"',
             ]) {
                 const resultId = await harness.run(adapter, sql);
                 const { manifest } = await harness.service.snapshot(resultId);
@@ -202,10 +216,10 @@ describe('oracle source', () => {
                 assert.equal(manifest.rowCount, 1, sql);
             }
             for (const sql of [
-                'SELECT * FROM dokument',
-                'SELECT * FROM app.v_dokument',
-                'SELECT * FROM "APP"."V_DOKUMENT"',
-                'SELECT id dokument FROM app.dokument',
+                'SELECT * FROM invoices',
+                'SELECT * FROM app.v_invoices',
+                'SELECT * FROM "APP"."V_INVOICES"',
+                'SELECT id invoices FROM app.invoices',
                 'SELECT app.f_auto FROM dual',
                 'SELECT app.pkg.f FROM dual',
                 'SELECT pkg.f FROM dual',

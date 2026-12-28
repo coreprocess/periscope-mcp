@@ -1,8 +1,16 @@
 import type { z } from 'zod';
 import { PeriscopeError, QueryRejectedError } from '../core/errors.ts';
+import { checkFilterLength } from '../core/glob.ts';
 
 /** How long describing a source may take, getting it ready included. */
 export const DESCRIBE_TIMEOUT_MS = 45_000;
+
+/**
+ * The longest text of a query, on every source type. What reading a query costs is decided by whoever sends it,
+ * and most of that reading happens on the thread that serves requests (the lexers and parsers of the sources), so
+ * the tools refuse a longer text before anything reads it. Queries people and agents write stay far below it.
+ */
+export const MAX_QUERY_CHARS = 100_000;
 
 /** Validates per-type query options, rejecting unknown keys. */
 export const parseOptions = <T extends z.ZodType>(schema: T, options: Record<string, unknown>): z.infer<T> => {
@@ -16,13 +24,15 @@ export const parseOptions = <T extends z.ZodType>(schema: T, options: Record<str
 };
 
 /** Converts a `describe` filter (`*` and `?` wildcards, case-insensitive) into a SQL LIKE pattern. */
-export const likePattern = (filter: string | undefined): string =>
-    filter
+export const likePattern = (filter: string | undefined): string => {
+    checkFilterLength(filter);
+    return filter
         ? filter
               .replace(/[%_\\]/g, '\\$&')
               .replace(/\*/g, '%')
               .replace(/\?/g, '_')
         : '%';
+};
 
 /**
  * End of a `--` line comment for the SQL lexers: the first CR or LF, because SQL Server ends a line comment at a

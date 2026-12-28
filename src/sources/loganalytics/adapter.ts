@@ -5,23 +5,31 @@ import type { LogAnalyticsSourceConfig } from '../../config/sources.ts';
 import { parseIsoDuration } from '../../core/duration.ts';
 import { PeriscopeError, QueryRejectedError, WireGuardError } from '../../core/errors.ts';
 import { compileFilter } from '../../core/glob.ts';
+import { filterInTurns } from '../../core/turns.ts';
 import { type ParquetColumn, scalarColumn, timestampColumn } from '../../results/parquet/columns.ts';
 import type {
     ExecutionContext,
     PreparedQuery,
+    QueryTarget,
     ResultStream,
     SourceAdapter,
     SourceInfo,
+    SourceMember,
     TabularStream,
 } from '../adapter.ts';
 import { DESCRIBE_TIMEOUT_MS, parseOptions, remaining } from '../common.ts';
 import { createSourceHttp, type SourceHttp } from '../http.ts';
-import { checkOwnResourceOnly } from './guard.ts';
+import { isWorkspaceResourceId, WorkspaceDiscovery } from './discovery.ts';
+import { checkOwnResourceOnly, checkWithinReach, namedWorkspaces } from './guard.ts';
+import { CheckUnavailableError } from './parser.ts';
 
 /**
  * Log Analytics (and workspace-based Application Insights) through the query REST API.
  * The API has no write operations; Periscope only ever POSTs to the query endpoint and
- * requests tokens only for the query API audience (concept §7.1 A).
+ * requests tokens for it only for the query API audience (concept §7.1 A).
+ *
+ * A source with `DISCOVER=true` stands for every workspace the server's identity may read (`discovery.ts`): each
+ * call names the member it is for, and the query goes to that workspace.
  */
 
 const BATCH_ROWS = 5000;
@@ -47,13 +55,81 @@ interface KqlResponse {
 
 class ResultTooLargeError extends Error {}
 
-/** Operators after which rows are no longer independent per time window. */
+/**
+ * Words with which the rows of a time window are not the rows the whole span has for that window: operators that
+ * aggregate, order, limit or number rows or compare a row with its neighbours, operators and functions that bring in
+ * the rows of another query or of a stored function, and those that make rows which no time window narrows.
+ */
 const NON_SPLITTABLE =
-    /\b(summarize|count|dcount|top|top-nested|take|limit|sample|sort|order|distinct|join|lookup|make-series|evaluate|serialize|row_number|prev|next|scan|partition|render|as|fork|facet)\b/i;
+    /\b(?:summarize|count|dcount|top|top-nested|take|limit|sample|sort|order|distinct|reduce|join|lookup|make-series|make-graph|graph-match|graph-shortest-paths|graph-mark-components|graph-to-table|evaluate|invoke|toscalar|serialize|row_number|row_cumsum|row_rank_dense|row_rank_min|row_window_session|prev|next|scan|partition|render|as|fork|facet|getschema|range|print|datatable|externaldata)\b/i;
 
-const stripStrings = (kql: string): string => kql.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, '""');
+/** With one of these a text is not read for where its strings end: strings over several lines, line ends of other kinds. */
+const NOT_READ_FOR_STRINGS = /```|~~~|[\v\f\u0085\u2028\u2029]/;
 
-export const isSplittable = (kql: string): boolean => !NON_SPLITTABLE.test(stripStrings(kql));
+const isLineEnd = (char: string | undefined): boolean => char === '\n' || char === '\r';
+
+/**
+ * Where the string ends that opens at `open`, or `undefined` if it does not end in its line. A string behind `@`
+ * takes a backslash as it is and its own quote twice for one; any other takes the character behind a backslash.
+ */
+const endOfString = (kql: string, open: number): number | undefined => {
+    const quote = kql[open];
+    const verbatim = kql[open - 1] === '@';
+    for (let at = open + 1; at < kql.length; at++) {
+        const char = kql[at];
+        if (isLineEnd(char)) return undefined;
+        if (char === '\\' && !verbatim) at++;
+        else if (char === quote && verbatim && kql[at + 1] === quote) at++;
+        else if (char === quote) return at;
+    }
+    return undefined;
+};
+
+/**
+ * Whether a pipe stands inside parentheses: a query within the query (`in (U | project Id)`, `toscalar(U | …)`,
+ * `union (T | …)`), whose rows are those of the window and not of the whole span.
+ *
+ * One pass over the text. Parentheses and pipes in strings and comments do not count, so the strings and comments
+ * are read as Kusto reads them; a text of which that cannot be said for certain (a string that does not end in its
+ * line, a string over several lines) counts as having such a pipe. A closing parenthesis that is taken for one
+ * while it stands in a string would hide the pipe behind it, which is the one mistake that must not happen.
+ */
+const hasPipeInParentheses = (kql: string): boolean => {
+    if (NOT_READ_FOR_STRINGS.test(kql)) return true;
+    let depth = 0;
+    for (let at = 0; at < kql.length; at++) {
+        const char = kql[at];
+        if (char === '(') depth++;
+        else if (char === ')') depth = Math.max(depth - 1, 0);
+        else if (char === '|' && depth > 0) return true;
+        else if (char === '/' && kql[at + 1] === '/') {
+            while (at + 1 < kql.length && !isLineEnd(kql[at + 1])) at++;
+        } else if (char === '"' || char === "'") {
+            const end = endOfString(kql, at);
+            if (end === undefined) return true;
+            at = end;
+        }
+    }
+    return false;
+};
+
+/**
+ * Whether a query whose result is too large may be run again over two halves of its time window, and the rows put
+ * together: only if it holds none of the words above and no query in parentheses.
+ *
+ * The words are looked for in the whole text, strings and comments included: a word that is taken for part of a
+ * string while it is none would have a query aggregated per window and joined, which is a wrong result. A word that
+ * only stands in a string or a comment costs the split, and never a row. Only the parentheses are counted outside
+ * strings and comments, where the other way round would be the mistake.
+ *
+ * What cannot be told from the text is not told: a stored function that is called by its name like a table, a
+ * table named where a list of values could stand (`in (OtherTable)`) and the value of a `let` that is a query
+ * are split like any table (`docs/CONCEPT.md`, known limits).
+ *
+ * It runs on the thread that serves requests, and passes over the text once for the words and once for the
+ * parentheses: the words are a fixed list, tried where a word starts.
+ */
+export const isSplittable = (kql: string): boolean => !NON_SPLITTABLE.test(kql) && !hasPipeInParentheses(kql);
 
 /** Resolves a timespan option (duration or `start/end` interval) to absolute bounds. */
 export const resolveTimespan = (timespan: string, now = Date.now()): { start: number; end: number } => {
@@ -131,35 +207,85 @@ export const mapKqlColumn = (column: KqlColumn): MappedKql => {
 export class LogAnalyticsAdapter implements SourceAdapter {
     readonly config: LogAnalyticsSourceConfig;
     readonly #tokenProvider: TokenProvider | undefined;
+    readonly #discoveryTokenProvider: TokenProvider | undefined;
     readonly #http: SourceHttp;
+    readonly #discovery: WorkspaceDiscovery | undefined;
+    #credential: DefaultAzureCredential | undefined;
     #token: TokenProvider | undefined;
+    #log: Logger | undefined;
 
-    constructor(config: LogAnalyticsSourceConfig, options: { tokenProvider?: TokenProvider } = {}) {
+    constructor(
+        config: LogAnalyticsSourceConfig,
+        options: { tokenProvider?: TokenProvider; discoveryTokenProvider?: TokenProvider } = {}
+    ) {
         this.config = config;
         this.#tokenProvider = options.tokenProvider;
+        this.#discoveryTokenProvider = options.discoveryTokenProvider;
         this.#http = createSourceHttp(config.maxQueryDurationMs);
-    }
-
-    async init(_log: Logger): Promise<void> {
-        if (this.#tokenProvider) {
-            this.#token = this.#tokenProvider;
-            return;
+        if (config.discovery) {
+            this.#discovery = new WorkspaceDiscovery({
+                source: config.name,
+                endpoint: config.discovery.endpoint,
+                http: this.#http,
+                token: () => this.#tokenFor(config.discovery?.endpoint ?? '', this.#discoveryTokenProvider),
+            });
         }
-        const credential = new DefaultAzureCredential();
-        const scope = `${this.config.endpoint}/.default`;
-        this.#token = async () => (await credential.getToken(scope)).token;
     }
 
-    get #queryUrl(): string {
+    /** A token of the server's identity for one audience; tests hand in their own. */
+    async #tokenFor(audience: string, provider: TokenProvider | undefined): Promise<string> {
+        if (provider) return provider();
+        this.#credential ??= new DefaultAzureCredential();
+        return (await this.#credential.getToken(`${audience}/.default`)).token;
+    }
+
+    async init(log: Logger): Promise<void> {
+        this.#log = log;
+        this.#token = () => this.#tokenFor(this.config.endpoint, this.#tokenProvider);
+    }
+
+    /** The members of a source that discovers them; any other source has none. */
+    get members(): WorkspaceDiscovery | undefined {
+        return this.#discovery;
+    }
+
+    /** How a query of another Log Analytics source names the workspace of this one. */
+    aliases(): string[] {
+        const { workspaceId, resourceId } = this.config;
+        const resource = resourceId?.toLowerCase().replace(/\/+$/, '');
+        return [workspaceId?.toLowerCase(), resource && isWorkspaceResourceId(resource) ? resource : undefined].filter(
+            (alias) => alias !== undefined
+        );
+    }
+
+    /** Where the queries of a call go: the source's own workspace or resource, or the member the call names. */
+    async #queryUrl(member: string | undefined, signal: AbortSignal): Promise<string> {
         const c = this.config;
+        if (this.#discovery) {
+            if (member === undefined) {
+                throw new PeriscopeError('invalid_argument', `Source '${c.name}' stands for many workspaces; name one`);
+            }
+            // the workspace as the discovery lists it now, never as a caller describes it
+            const workspace = await this.#discovery.get(member, signal);
+            return `${c.endpoint}/v1/workspaces/${encodeURIComponent(workspace.workspaceId)}/query`;
+        }
+        if (member !== undefined) {
+            throw new PeriscopeError('invalid_argument', `Source '${c.name}' is one workspace and has no members`);
+        }
         return c.workspaceId
             ? `${c.endpoint}/v1/workspaces/${encodeURIComponent(c.workspaceId)}/query`
             : `${c.endpoint}/v1${c.resourceId}/query`;
     }
 
-    /** The only network call this source makes. */
-    async #query(kql: string, timespan: string, signal: AbortSignal, timeoutMs: number): Promise<KqlTable> {
-        const url = this.#queryUrl;
+    /** The only network call this source makes for a query. */
+    async #query(
+        kql: string,
+        timespan: string,
+        signal: AbortSignal,
+        timeoutMs: number,
+        member: string | undefined
+    ): Promise<KqlTable> {
+        const url = await this.#queryUrl(member, signal);
         if (!url.startsWith(`${this.config.endpoint}/v1/`) || !url.endsWith('/query')) {
             throw new WireGuardError(this.config.name, `POST ${url}`);
         }
@@ -174,6 +300,8 @@ export class LogAnalyticsAdapter implements SourceAdapter {
             },
             body: JSON.stringify({ query: kql, timespan }),
             signal,
+            // the token and the query go to the configured address and nowhere it points to
+            redirect: 'error',
         });
         const body = (await response.json().catch(() => ({}))) as KqlResponse;
         const message = [body.error?.message, body.error?.innererror?.message].filter(Boolean).join(': ');
@@ -196,6 +324,11 @@ export class LogAnalyticsAdapter implements SourceAdapter {
             queryLanguage: 'KQL (Kusto Query Language)',
             dialectHints: [
                 `Time range comes from options.timespan (default ${this.config.defaultTimespan}); no need to filter TimeGenerated for it.`,
+                ...(this.#discovery
+                    ? [
+                          'This source stands for many workspaces, its members: each call names the member it is for, and the query runs in that workspace.',
+                      ]
+                    : []),
                 this.config.resourceId
                     ? 'Scoped to one Application Insights resource: classic table names work (requests, dependencies, traces, exceptions).'
                     : 'Workspace tables for Application Insights: AppRequests, AppDependencies, AppTraces, AppExceptions, AppEvents, AppMetrics.',
@@ -204,7 +337,10 @@ export class LogAnalyticsAdapter implements SourceAdapter {
                 ...(this.config.allowCrossResource
                     ? []
                     : [
-                          'Queries stay in this workspace or resource: workspace(), app(), resource(), adx() and arg() are rejected.',
+                          'Queries stay in this workspace or resource: workspace(), app(), resource(), adx(), arg(), cluster() and database() are rejected, ' +
+                              'and so are externaldata, external tables, stored query results, entity groups and every evaluate plugin that does more than compute on its rows. ' +
+                              'table() takes one plain name in quotes, not a name that is computed or handed in. ' +
+                              'Such text is rejected also where it only stands in a string or a comment.',
                       ]),
             ],
             options: {
@@ -213,7 +349,12 @@ export class LogAnalyticsAdapter implements SourceAdapter {
             params: 'not used',
             readOnlyLayers: [
                 'query API only (it has no write operations)',
-                'single hard-coded endpoint; tokens only for the query API audience',
+                'single hard-coded endpoint; tokens for it only for the query API audience',
+                ...(this.#discovery
+                    ? [
+                          'members are listed and looked up with fixed Resource Graph queries; their token goes to that endpoint only',
+                      ]
+                    : []),
                 'control commands rejected',
             ],
             credential: 'read-only verified',
@@ -221,29 +362,85 @@ export class LogAnalyticsAdapter implements SourceAdapter {
         };
     }
 
-    async validate(query: string, _params: unknown, options: Record<string, unknown>): Promise<PreparedQuery> {
+    /**
+     * What a query names besides its own workspace, after the check that applies to the call: the source's own
+     * setting, and the reach of the group the call came through, if it came through one that sets a reach.
+     */
+    async #namedBy(kql: string, target: QueryTarget | undefined): Promise<string[] | 'unrestricted'> {
+        const caller = target?.caller ?? '';
+        if (!this.config.allowCrossResource) {
+            await checkOwnResourceOnly(kql, caller);
+            return [];
+        }
+        if (target?.uncovered) return checkWithinReach(kql, target.uncovered, caller);
+        // Nothing limits the query, so it runs whatever the check says: one the check rejects, and one that could not
+        // be checked at all because the parser did not load or too many queries wait for it. What such a query reaches
+        // is not known then: it is recorded as unrestricted, so that no group with a reach of its own lets its result
+        // be read.
+        try {
+            return await namedWorkspaces(kql, caller);
+        } catch (error) {
+            if (error instanceof QueryRejectedError) return 'unrestricted';
+            if (!(error instanceof CheckUnavailableError)) throw error;
+            this.#log?.warn({ reason: error.code }, 'a query was not checked for the places it names');
+            return 'unrestricted';
+        }
+    }
+
+    async validate(
+        query: string,
+        _params: unknown,
+        options: Record<string, unknown>,
+        target?: QueryTarget
+    ): Promise<PreparedQuery> {
         const opts = parseOptions(optionsSchema, options);
         const trimmed = query.trim();
         if (!trimmed) throw new PeriscopeError('invalid_argument', 'query must not be empty');
         if (trimmed.startsWith('.')) throw new QueryRejectedError('Control commands are not allowed');
-        if (!this.config.allowCrossResource) checkOwnResourceOnly(trimmed);
+        const member = target?.member?.id;
+        if (Boolean(this.#discovery) !== (member !== undefined)) {
+            throw new PeriscopeError(
+                'invalid_argument',
+                this.#discovery
+                    ? `Source '${this.config.name}' stands for many workspaces; name one`
+                    : `Source '${this.config.name}' is one workspace and has no members`
+            );
+        }
+        const named = await this.#namedBy(trimmed, target);
         const timespan = opts.timespan ?? this.config.defaultTimespan;
         resolveTimespan(timespan);
-        return { query: trimmed, params: null, options: { ...opts, timespan } };
+        return {
+            query: trimmed,
+            params: null,
+            options: { ...opts, timespan },
+            ...(member !== undefined ? { member } : {}),
+            named,
+        };
     }
 
     async execute(prepared: PreparedQuery, context: ExecutionContext): Promise<ResultStream> {
         const timespan = prepared.options.timespan as string;
         const tables: KqlTable[] = [];
+        // read once for the query, not for every window that turns out too large
+        let splittable: boolean | undefined;
         const run = async (window: string, depth: number): Promise<void> => {
             try {
-                tables.push(await this.#query(prepared.query, window, context.signal, remaining(context.deadline)));
+                tables.push(
+                    await this.#query(
+                        prepared.query,
+                        window,
+                        context.signal,
+                        remaining(context.deadline),
+                        prepared.member
+                    )
+                );
             } catch (error) {
                 if (!(error instanceof ResultTooLargeError)) throw error;
-                if (!isSplittable(prepared.query) || depth >= MAX_SPLIT_DEPTH) {
+                splittable ??= isSplittable(prepared.query);
+                if (!splittable || depth >= MAX_SPLIT_DEPTH) {
                     throw new PeriscopeError(
                         'too_large',
-                        `${error.message}. The query cannot be split into time windows (it aggregates, sorts or limits); aggregate further or narrow the timespan`
+                        `${error.message}. The query cannot be split into time windows: it aggregates, sorts or limits, holds a query in parentheses, or its text holds the word of such an operator (summarize, top, join, take, …), be it in a string or a comment. Aggregate further or narrow the timespan`
                     );
                 }
                 const { start, end } = resolveTimespan(window);
@@ -276,7 +473,8 @@ export class LogAnalyticsAdapter implements SourceAdapter {
     async describe(
         path: string | undefined,
         filter: string | undefined,
-        signal: AbortSignal
+        signal: AbortSignal,
+        member?: SourceMember
     ): Promise<Record<string, unknown>> {
         const timespan = toInterval(resolveTimespan(this.config.defaultTimespan));
         const matches = compileFilter(filter);
@@ -285,28 +483,31 @@ export class LogAnalyticsAdapter implements SourceAdapter {
                 'union withsource=_Table * | summarize rows = count() by _Table | order by _Table asc',
                 timespan,
                 signal,
-                DESCRIBE_TIMEOUT_MS
+                DESCRIBE_TIMEOUT_MS,
+                member?.id
             );
             return {
                 level: 'tables',
                 timespan: this.config.defaultTimespan,
-                tables: table.rows
-                    .filter((row) => matches(String(row[0])))
-                    .map((row) => ({ table: row[0], rows: row[1] })),
+                tables: (await filterInTurns(table.rows, (row) => matches(String(row[0])), signal)).map((row) => ({
+                    table: row[0],
+                    rows: row[1],
+                })),
             };
         }
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(path))
             throw new PeriscopeError('invalid_argument', `Invalid table name '${path}'`);
-        const schema = await this.#query(`${path} | getschema`, timespan, signal, DESCRIBE_TIMEOUT_MS);
+        const schema = await this.#query(`${path} | getschema`, timespan, signal, DESCRIBE_TIMEOUT_MS, member?.id);
         const index = (name: string): number => schema.columns.findIndex((c) => c.name === name);
         const nameAt = index('ColumnName');
         const typeAt = index('ColumnType');
         return {
             level: 'table',
             table: path,
-            columns: schema.rows
-                .filter((row) => matches(String(row[nameAt])))
-                .map((row) => ({ name: row[nameAt], type: row[typeAt] })),
+            columns: (await filterInTurns(schema.rows, (row) => matches(String(row[nameAt])), signal)).map((row) => ({
+                name: row[nameAt],
+                type: row[typeAt],
+            })),
         };
     }
 

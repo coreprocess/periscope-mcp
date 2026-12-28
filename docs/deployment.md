@@ -144,7 +144,7 @@ Read-only does not depend on the credential, but read-only credentials are a fre
 |---|---|
 | Cosmos DB | Managed identity with *Cosmos DB Built-in Data Reader* (`cosmos_data_readers`), or the account's read-only key |
 | Blob Storage | Managed identity with *Storage Blob Data Reader*, or a SAS with `sp=rl` |
-| Log Analytics | Managed identity with *Log Analytics Reader* |
+| Log Analytics | Managed identity with *Log Analytics Reader*. A source with `DISCOVER=true` finds every workspace the identity may read: assign the role on the workspaces it shall find, or on a resource group, subscription or management group above them, and nothing that writes |
 | Resource Graph | Managed identity with *Reader* on the subscriptions in scope, plus *Security Reader* for Defender for Cloud (`securityresources`) |
 | PostgreSQL | A role with `pg_read_all_data` or per-schema `SELECT`; Entra login for the managed identity. The system relations with credentials that such a role reads (user mappings, password hashes, settings) are closed by Periscope. |
 | Oracle | A user with `CREATE SESSION` and `READ` grants. Add `SELECT_CATALOG_ROLE` for the precise routine analysis. Without it, user-defined routines are blocked unless allowlisted. |
@@ -159,6 +159,21 @@ A source's tool, called without arguments, shows the source's credential state (
 
 **Recommended for Oracle,** with DBA approval: a `BEFORE DDL` trigger that raises an error when `SYS_CONTEXT('USERENV', 'MODULE') = 'periscope'`. Periscope sets this module name on every connection.
 
+### Source groups
+
+Where Periscope is reached through a host that implements the configuration extension
+([configuration-extension.md](configuration-extension.md)), a person forms groups of sources on a page of Periscope
+that the host shows, and the host sends the result with every request. Nothing of it is stored in Periscope, and the
+deployment needs no further resource and no second host name.
+
+- Set `PERISCOPE_CONFIGURATION=required` (in the module: `settings = { PERISCOPE_CONFIGURATION = "required" }`)
+  when the server is used only through such a host. A request without a configuration then gets nothing, instead of
+  every source the caller's roles allow.
+- Groups are no access control against other callers: whoever may call Periscope can send any configuration.
+  Separate audiences with `ROLES` (step 3) and with identities of their own.
+- A `loganalytics` source with `discover = "true"` in its `settings` offers every workspace its identity may read,
+  for groups to choose from. `DISCOVER_ENDPOINT` has to be `https`.
+
 ## 6. Operations
 
 - **Audit log.** JSON lines on stdout (`stream: "audit"`), with one event per tool call, per start and end of a query (`query.start`, `query.end`) and of an export (`export.start`, `export.end`: files, bytes, and the ID and version of the artifact or the directory). Neither result data nor the link of an export is ever logged.
@@ -170,4 +185,96 @@ A source's tool, called without arguments, shows the source's credential state (
   - Remove `PERISCOPE_DOWNLOAD_URL_TTL`, and set `PERISCOPE_ARTIFACT_HOSTS`.
   - Change prompts and skills that download with `curl` from `download.manifestUrl`; `get_result` now answers `content` (format, number of files, size) instead of `download`.
   - Drop gateway rules that were only for `/r/…`: long responses, byte ranges, access logs switched off for those paths.
-- **Limits.** Per source, `MAX_QUERY_DURATION` and `MAX_RESULT_BYTES`; for Cosmos `MAX_RU_PER_SEC`; for Redis `MAX_OPS_PER_SEC`; per user, `PERISCOPE_MAX_CONCURRENT_QUERIES`, for queries and for exports.
+- **Update to a version with source groups.** Nothing has to change: without `PERISCOPE_CONFIGURATION` and without a
+  host that sends a configuration, Periscope offers what it did. A source named `get_configuration_options` or
+  `validate_configuration` has to be renamed. Over http the server now also declares the capability `resources`
+  and the extension.
+- **Update from 0.8.0 or earlier: the Log Analytics check (security fix).** Up to 0.8.0 a query could leave its
+  workspace past `ALLOW_CROSS_RESOURCE=false`: in spellings the check read differently than the service does (a
+  comment ended by a lone carriage return or a Unicode line end, a bracketed name written as another kind of string,
+  a name in braces, typed literals, characters that cannot be seen, and a few more), and by means the check did not
+  look for at all (`externaldata`, external tables, stored query results, entity groups, plugins of `evaluate` that
+  send requests). The check now parses the query with Microsoft's own KQL parser and compares that with the plain
+  text ([configuration.md](configuration.md), `loganalytics`; `docs/CONCEPT.md` §7.3). What changes for a
+  deployment:
+  - A source with `ALLOW_CROSS_RESOURCE=false` rejects more than before: every query that is not valid KQL;
+    `externaldata`, `external_table()`, `stored_query_result()`, `graph()`, entity groups, `macro-expand`, `alias`,
+    `declare pattern`, words that start with `__`, and `evaluate` with any plugin but the 26 that only compute, as
+    well as a call of a function by the name of one of the other plugins; `table()` and `materialized_view()` with
+    anything but one plain name in plain quotes (`table(tableName)` with a name that is handed in is rejected); a
+    query in which `workspace(`, `app(`, `resource(`, `adx(`, `arg(`, `cluster(`, `database(` or one of the texts
+    above only stands in a string or a comment, or that holds the word `evaluate` elsewhere than before an accepted
+    plugin; one of the seven names with a bracket behind it, as the last value a statement assigns, or anywhere
+    outside a pipe without a call; a column named like one of the seven, in any case of its letters, right before a
+    parenthesis (`by Resource, (bin(…))`); zero-width characters, unusual blanks or line ends, a line that starts
+    with `#`; more than 100,000 characters, nesting deeper than 200 levels, or a query that cannot be checked within
+    a second. Change prompts and saved queries that do so; [configuration.md](configuration.md) says how to write
+    each of them instead.
+  - Every Log Analytics query is checked before it is sent, on a source with the default
+    `ALLOW_CROSS_RESOURCE=true` as well. Such a source still runs every query, also one that could not be checked
+    (nested too deep, not read in time, the parser not loaded, too many checks waiting); what the check finds there only
+    decides which source groups answer for the result. One thing is new for it: the check takes a few milliseconds
+    per query (for a query of several ten thousand characters up to a second), and longer while others wait to be
+    checked.
+  - On every source type, a query now needs a free place of its caller (`PERISCOPE_MAX_CONCURRENT_QUERIES`) before
+    it is checked. A caller at the limit gets `limit_exceeded` also for a query that would have been rejected.
+  - The checks are done one after the other; the ones that wait take turns by caller, and at most 32 wait. A caller
+    is the identity that signed in. **Where a host signs in with its own identity and runs many agents, all of them
+    are one caller**: they share its `PERISCOPE_MAX_CONCURRENT_QUERIES` places (default 4) and its turn among the
+    waiting checks, and one agent that fills them holds up the others. Raise `PERISCOPE_MAX_CONCURRENT_QUERIES` for
+    such a deployment to about the number of queries its agents run at the same time, and the container's memory
+    limit with it (below). An agent that is turned away at the limit is told that the queries are those of its
+    sign-in: it may have none of its own running.
+  - What stays open: a function saved in a workspace may itself name other workspaces, read external data or call a
+    plugin. Review the functions saved in a workspace before you confine a source to it, and check who may write to
+    it.
+  - Memory: the parser runs in a thread of its own that starts with the first Log Analytics query, in about 0.6 s.
+    From then on the pod uses 150 to 260 MB more (resident memory; the thread's heap is capped at 256 MB, the heap of
+    the main thread does not grow). Raise a tight memory limit by 300 MB. A deployment without a `loganalytics`
+    source does not start it.
+  - Memory of running queries (not new, but it counts once `PERISCOPE_MAX_CONCURRENT_QUERIES` is raised): a query
+    whose result is a table (the SQL sources and Log Analytics) writes each Parquet part in a thread of its own,
+    one at a time for a query. The thread starts with the first rows and ends when the part is closed or the query
+    ends; its heap is capped at 512 MB, which bounds one thread and not the process. A result of documents has no
+    such thread. So the memory a pod needs follows the number of queries that run at the same time. One
+    measurement from a test run, not a guarantee: 193 MB resident with no query, 386 MB after one, 1.4 GB with 30
+    queries at once, 2.5 GB with 58, and less again afterwards. Set the container's memory limit for the number
+    of queries the raised limit lets run at once, and watch it under that load: a pod that reaches its limit ends
+    with every query it runs.
+  - Requests to the Log Analytics query API, to Resource Graph and to Entra's token endpoint no longer follow
+    redirects; an `ENDPOINT` that answers with one has to be set to the address it points to.
+- **Update from 0.8.0 or earlier: limits of a call.** Four kinds of call that were accepted are now refused, on
+  every source type ([configuration.md](configuration.md#limits-of-a-call) has the texts of the answers):
+  - a `query` of more than 100,000 characters (`query_rejected`), also on a `loganalytics` source with
+    `ALLOW_CROSS_RESOURCE=true`, which ran such a query unchecked before;
+  - a glob of more than 4,096 characters as the query of a `blob` or `sftp` source, and a `filter` of more than
+    4,096 characters when describing (`invalid_argument`); a path in the `ALLOW` of a `rest` source that is longer
+    is a configuration Periscope does not start with (`config_invalid`);
+  - `read_result` with more than 500 `columns`, or with one of more than 256 characters.
+
+  Up to a megabyte of such text was read on the thread that serves every request, and some of it took that thread
+  for seconds to minutes. Nothing has to be configured. A prompt or a tool that generates queries of that size has
+  to send smaller ones: several queries, or a join against a table instead of a list of values. What is left after
+  these limits is in `docs/CONCEPT.md` (§7.1, "Known limits"), per query and per request. The part an operator
+  acts on: a query of 100,000 characters that is made for it still takes Postgres' parser one to two and a half
+  seconds on the serving thread, a request body holds about ten of them, and as many as the caller has places
+  (`PERISCOPE_MAX_CONCURRENT_QUERIES`) are read in a row. Measured with eight places, one body held the thread for
+  19 s (about half with the default of four), and `/healthz` was not answered meanwhile. A caller who is signed in
+  and repeats such bodies can so make the liveness probe fail and the replica restart, with everyone's running
+  queries. Until the parse runs in a thread of its own (not built yet): set the liveness probe's timeout and the
+  number of failures it accepts so that such a body does not reach them (the Terraform module leaves the
+  platform's defaults: every 10 s, 1 s, three failures), keep the circle of those who may sign in small
+  (assignment required on the Entra application), and look for long queries in the audit log. Describes take no
+  place of their caller, but a listing that is held against a filter or a glob gives way to other requests every
+  4 ms, and a pattern no longer costs by its length. Many such listings at once can still hold the server for
+  seconds (one name of each per turn), so the advice on the probe and on who may sign in covers them, too.
+- **Update from 0.8.0 or earlier: Log Analytics results that are too large.** A query whose result exceeds the
+  service's cap is fetched in time windows only if its rows do not depend on the window. More queries count as
+  depending on it now and fail with `too_large` instead: those with `reduce`, `getschema`, `invoke`, `toscalar`,
+  `range`, `print`, `datatable`, `externaldata`, `row_cumsum` and the other `row_…` functions, or a graph operator,
+  and those with a pipe inside parentheses (`in (Other | project Id)`, `union (T | …), (U | …)`,
+  `mv-apply … on (… | …)`). Before, such a query could come back with the rows of each window put together, which
+  are not the rows of the query. Aggregate further or narrow the timespan. Still split like a table, because the
+  text does not tell: a function stored in the workspace and called by its name, `in (OtherTable)`, and a `let`
+  whose value is a query.
+- **Limits.** Per source, `MAX_QUERY_DURATION` and `MAX_RESULT_BYTES`; for Cosmos `MAX_RU_PER_SEC`; for Redis `MAX_OPS_PER_SEC`; per user, `PERISCOPE_MAX_CONCURRENT_QUERIES`, for queries and for exports. A user is the identity that signed in: an application that signs in as itself is one user, however many agents it runs, so raise that limit for it, and the container's memory limit with it: a running query with a table as its result holds a thread with a heap of up to 512 MB (the update notes above have a measurement).

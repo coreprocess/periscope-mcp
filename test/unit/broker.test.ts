@@ -37,6 +37,8 @@ const startEntra = async () => {
         roles: ['Periscope.Reader'],
         refreshRoles: ['Periscope.Reader'],
         tokenRequests: [] as URLSearchParams[],
+        /** Where the token endpoint sends whoever asks it, instead of answering. */
+        redirectTokenRequestsTo: undefined as string | undefined,
     };
     let origin = '';
     const idToken = (claims: Record<string, unknown>, privateKey: CryptoKey) =>
@@ -67,6 +69,11 @@ const startEntra = async () => {
             if (req.url === `/${TENANT}/oauth2/v2.0/token`) {
                 const form = new URLSearchParams(body);
                 state.tokenRequests.push(form);
+                if (state.redirectTokenRequestsTo) {
+                    // 307 asks the sender to repeat the request, body and all, at another address
+                    res.writeHead(307, { location: state.redirectTokenRequestsTo });
+                    return res.end();
+                }
                 if (state.outage) return json(503, { error: 'temporarily_unavailable' });
                 if (form.get('client_id') !== APP_ID || form.get('client_assertion') !== ASSERTION) {
                     return json(401, { error: 'invalid_client' });
@@ -533,6 +540,35 @@ describe('entra broker (OAuth authorization server in front of Entra)', () => {
             code_verifier: 'x',
         });
         assert.equal(((await tooShort.json()) as { error: string }).error, 'invalid_grant');
+    });
+
+    it('does not take its credential to where the token endpoint redirects', async () => {
+        const received: string[] = [];
+        const elsewhere = createServer((req, res) => {
+            let body = '';
+            req.on('data', (chunk) => (body += chunk));
+            req.on('end', () => {
+                received.push(body);
+                res.writeHead(200, { 'content-type': 'application/json' });
+                res.end('{}');
+            });
+        });
+        entra.state.redirectTokenRequestsTo = `${await listen(elsewhere)}/token`;
+        try {
+            const registered = (await (await register({ redirect_uris: [LOOPBACK] })).json()) as { client_id: string };
+            const asked = entra.state.tokenRequests.length;
+            const { back } = await authorize(registered.client_id, b64(randomBytes(32)));
+            // the request went to the token endpoint with the credential in it, and was not repeated elsewhere
+            assert.equal(entra.state.tokenRequests.length, asked + 1);
+            assert.equal(entra.state.tokenRequests.at(-1)?.get('client_assertion'), ASSERTION);
+            assert.deepEqual(received, []);
+            // the sign-in ends as it does when Entra cannot be reached: without a code
+            const location = back?.headers.get('location');
+            assert.equal(location ? new URL(location).searchParams.has('code') : false, false);
+        } finally {
+            entra.state.redirectTokenRequestsTo = undefined;
+            await new Promise((resolve) => elsewhere.close(resolve));
+        }
     });
 
     it('presents a managed identity token as client assertion (Container Apps, App Service)', async () => {

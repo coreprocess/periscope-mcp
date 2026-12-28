@@ -55,6 +55,11 @@ export interface Config {
     /** Signs references to original files and seals the OAuth tokens of entra-broker. */
     signingKey: Buffer;
     signingKeyGenerated: boolean;
+    /**
+     * Whether a request has to carry a configuration (`docs/configuration-extension.md`): `required` offers nothing
+     * to a request without one.
+     */
+    configuration: 'optional' | 'required';
     /** Where results may be exported to by link; none: no export over http. */
     artifactHosts: ArtifactHost[];
     read: { maxRows: number; maxBytes: number; maxValueChars: number };
@@ -254,6 +259,11 @@ export const loadConfig = (env: Env = process.env): Config => {
         signingKeyGenerated = true;
     }
 
+    const configuration = enumVar(env, 'PERISCOPE_CONFIGURATION', ['optional', 'required'] as const, 'optional');
+    if (configuration === 'required' && transport !== 'http') {
+        fail('PERISCOPE_CONFIGURATION', "'required' needs the http transport: only a request over http carries one");
+    }
+
     const maxQueryDurationMs = durationVar(env, 'PERISCOPE_MAX_QUERY_DURATION', 'PT15M');
     const maxResultBytes = intVar(env, 'PERISCOPE_MAX_RESULT_BYTES', 10 * 1024 ** 3);
 
@@ -289,6 +299,7 @@ export const loadConfig = (env: Env = process.env): Config => {
         },
         signingKey,
         signingKeyGenerated,
+        configuration,
         artifactHosts: artifactHostsVar(env, 'PERISCOPE_ARTIFACT_HOSTS'),
         read: {
             maxRows: intVar(env, 'PERISCOPE_READ_MAX_ROWS', 500),

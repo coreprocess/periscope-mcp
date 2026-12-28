@@ -9,6 +9,7 @@ import { runInNewContext } from 'node:vm';
 import { pino } from 'pino';
 import { loadConfig } from '../../src/config/env.ts';
 import type { SourceConfig } from '../../src/config/sources.ts';
+import { isPeriscopeError } from '../../src/core/errors.ts';
 import { newResultId } from '../../src/core/ids.ts';
 import { createLoggers, nullLoggers } from '../../src/core/logger.ts';
 import { scalarColumn } from '../../src/results/parquet/columns.ts';
@@ -492,7 +493,16 @@ describe('result jobs', () => {
         const prepared = await adapter.validate('q');
         const started: string[] = [];
         for (let i = 0; i < 8; i++) started.push(await harness.service.start(adapter, prepared, caller));
-        await assert.rejects(harness.service.start(adapter, prepared, caller), /Too many concurrent queries/);
+        // the text is true for a person and for an agent that shares its sign-in with others and sees none of the eight
+        await assert.rejects(
+            harness.service.start(adapter, prepared, caller),
+            (error: unknown) =>
+                isPeriscopeError(error) &&
+                error.code === 'limit_exceeded' &&
+                /^Too many concurrent queries \(8\) for this sign-in: .* somebody else who shares the sign-in started\. Run the query again in a moment, or cancel one of your own$/.test(
+                    error.message
+                )
+        );
         for (const id of started) await harness.service.cancel(id);
         for (const id of started) await finish(id);
     });

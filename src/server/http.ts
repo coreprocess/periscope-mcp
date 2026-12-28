@@ -1,16 +1,36 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { hostHeaderValidation, originValidation, requireBearerAuth } from '@modelcontextprotocol/express';
 import { toNodeHandler } from '@modelcontextprotocol/node';
-import { createMcpHandler } from '@modelcontextprotocol/server';
+import { createMcpHandler, ProtocolErrorCode } from '@modelcontextprotocol/server';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { EntraBroker } from '../auth/broker.ts';
 import { authEndpoints, claimsOf, createEntraVerifier, protectedResourceMetadata } from '../auth/entra.ts';
 import type { Config } from '../config/env.ts';
+import { markerData, type RequestedConfiguration, readRequestedConfiguration } from '../configuration/extension.ts';
+import { PeriscopeError } from '../core/errors.ts';
 import type { ToolContext } from '../tools/context.ts';
 import { callerOf, createMcpServer } from '../tools/tools.ts';
 
 const MAX_BODY = 1024 * 1024;
+
+/**
+ * What the request that is being served says about its configuration. If that did not travel with the call, the
+ * request fails: taken for a request without a configuration, it would be offered every source its caller's roles
+ * allow.
+ */
+export const configurationOfRequest = (
+    requested: AsyncLocalStorage<RequestedConfiguration>,
+    context: ToolContext
+): RequestedConfiguration => {
+    const configuration = requested.getStore();
+    if (!configuration) {
+        context.loggers.log.error('what a request says about its configuration was lost on the way to its server');
+        throw new PeriscopeError('internal', 'The configuration of the request is not known');
+    }
+    return configuration;
+};
 
 /**
  * Builds the Express app: RFC 9728 metadata, the MCP endpoint (stateless Streamable HTTP,
@@ -33,14 +53,37 @@ export const createHttpApp = (config: Config, context: ToolContext) => {
         res.json({ status: 'ok' });
     });
 
+    // The server of a request is built for the configuration that request carries. The factory is not given the
+    // body, so what the body says about it travels with the call that serves the request.
+    const requested = new AsyncLocalStorage<RequestedConfiguration>();
     const mcp = toNodeHandler(
-        createMcpHandler(({ authInfo }) => createMcpServer(context, callerOf(context, authInfo)), {
-            legacy: 'stateless',
-        }),
+        createMcpHandler(
+            ({ authInfo }) => {
+                const configuration = configurationOfRequest(requested, context);
+                return createMcpServer(context, callerOf(context, authInfo), configuration);
+            },
+            { legacy: 'stateless' }
+        ),
         {
             maxRequestBodySize: MAX_BODY,
         }
     );
+    const serve = (req: Request, res: Response): void => {
+        const configuration = readRequestedConfiguration(req.body);
+        if (configuration.kind === 'batch') {
+            res.status(400).json({
+                jsonrpc: '2.0',
+                error: {
+                    code: ProtocolErrorCode.InvalidParams,
+                    message: 'A batch must not carry a configuration; send each request on its own',
+                    data: markerData('invalid'),
+                },
+                id: null,
+            });
+            return;
+        }
+        void requested.run(configuration, () => mcp(req, res, req.body));
+    };
     const handlers: express.RequestHandler[] = [];
     const requireRole = (req: Request, res: Response, next: NextFunction) => {
         const claims = claimsOf((req as Request & { auth?: Parameters<typeof claimsOf>[0] }).auth);
@@ -82,7 +125,7 @@ export const createHttpApp = (config: Config, context: ToolContext) => {
             requireRole
         );
     }
-    app.post('/mcp', ...handlers, express.json({ limit: MAX_BODY }), (req, res) => void mcp(req, res, req.body));
+    app.post('/mcp', ...handlers, express.json({ limit: MAX_BODY }), serve);
     app.all('/mcp', (_req, res) => {
         res.status(405)
             .set('Allow', 'POST')

@@ -69,7 +69,8 @@ export class ExportService {
         if (active >= maxConcurrentExportsPerUser) {
             throw new PeriscopeError(
                 'limit_exceeded',
-                `Too many concurrent exports (${active}); wait for one to finish or cancel it`
+                `Too many concurrent exports (${active}) for this sign-in: every export that runs under it counts, also one ` +
+                    'that somebody else who shares the sign-in started. Export again in a moment, or cancel one of your own'
             );
         }
         const now = new Date().toISOString();

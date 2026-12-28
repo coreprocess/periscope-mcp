@@ -681,6 +681,8 @@ export class EntraBroker {
                 headers: { 'content-type': 'application/x-www-form-urlencoded' },
                 body,
                 signal: AbortSignal.timeout(15_000),
+                // the body holds the client's credential: it goes to the token endpoint and nowhere that points to
+                redirect: 'error',
             });
         } catch {
             throw new OAuthFailure('temporarily_unavailable', 'Entra ID is not reachable');

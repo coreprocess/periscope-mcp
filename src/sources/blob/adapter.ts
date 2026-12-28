@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { BlobSourceConfig } from '../../config/sources.ts';
 import { PeriscopeError } from '../../core/errors.ts';
 import { compileFilter, compileGlob } from '../../core/glob.ts';
+import { filterInTurns, inTurn } from '../../core/turns.ts';
 import type {
     CredentialState,
     DocumentStream,
@@ -162,6 +163,7 @@ export class BlobAdapter implements SourceAdapter, FileProvider {
                     if (context.signal.aborted) return;
                     const rows: unknown[] = [];
                     for (const match of page.blobs) {
+                        await inTurn(abortSignal);
                         if (!glob.matches(match.name)) continue;
                         const blob = client.getContainerClient(match.containerName).getBlobClient(match.name);
                         const props = await blob.getProperties({ abortSignal });
@@ -199,9 +201,12 @@ export class BlobAdapter implements SourceAdapter, FileProvider {
             });
             for await (const page of iterator.byPage({ maxPageSize: PAGE_SIZE })) {
                 if (context.signal.aborted) return;
-                const rows = page.segment.blobItems
-                    .filter((item) => glob.matches(item.name))
-                    .map((item) => toRow(plan.container as string, item, context, plan.include));
+                const matching = await filterInTurns(
+                    page.segment.blobItems,
+                    (item) => glob.matches(item.name),
+                    abortSignal
+                );
+                const rows = matching.map((item) => toRow(plan.container as string, item, context, plan.include));
                 for (const row of rows) track(row);
                 if (rows.length) yield rows;
             }
@@ -254,6 +259,7 @@ export class BlobAdapter implements SourceAdapter, FileProvider {
             const containers: { name: string; lastModified: string | null }[] = [];
             let truncated = false;
             for await (const container of client.listContainers({ abortSignal: signal })) {
+                await inTurn(signal);
                 if (!matches(container.name)) continue;
                 if (containers.length >= DESCRIBE_LIMIT) {
                     truncated = true;
@@ -275,6 +281,7 @@ export class BlobAdapter implements SourceAdapter, FileProvider {
         let truncated = false;
         for await (const item of container.listBlobsByHierarchy('/', { prefix, abortSignal: signal })) {
             const leaf = item.name.slice(prefix.length).replace(/\/$/, '');
+            await inTurn(signal);
             if (!matches(leaf)) continue;
             if (prefixes.length + blobs.length >= DESCRIBE_LIMIT) {
                 truncated = true;

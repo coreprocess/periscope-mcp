@@ -4,7 +4,7 @@ import { after, before, describe, it } from 'node:test';
 import { BlobServiceClient } from '@azure/storage-blob';
 import { GenericContainer, type StartedTestContainer, Wait } from 'testcontainers';
 import type { BlobSourceConfig } from '../../src/config/sources.ts';
-import { WireGuardError } from '../../src/core/errors.ts';
+import { isPeriscopeError, WireGuardError } from '../../src/core/errors.ts';
 import { nullLoggers } from '../../src/core/logger.ts';
 import { Signer } from '../../src/core/signing.ts';
 import { readFileWindow } from '../../src/results/file-window.ts';
@@ -208,5 +208,28 @@ describe('blob source', () => {
         assert.ok(top.containers.some((c) => c.name === 'docs'));
         const level = (await adapter.describe('docs/invoices', undefined, noLimit)) as { prefixes: string[] };
         assert.deepEqual(level.prefixes.sort(), ['invoices/2025/', 'invoices/2026/']);
+    });
+
+    it('takes no glob and no filter that is longer than a pattern may be', async () => {
+        const tooLong = (error: unknown): boolean =>
+            isPeriscopeError(error) &&
+            error.code === 'invalid_argument' &&
+            /may have at most 4096 characters$/.test(error.message);
+        // the longest ones are read, and a filter of nothing but stars matches every name
+        await adapter.validate(`invoices/${'*'.repeat(4087)}`, undefined, { container: 'docs' });
+        const all = (await adapter.describe('docs/invoices', '*'.repeat(4096), noLimit)) as { prefixes: string[] };
+        assert.deepEqual(all.prefixes.sort(), ['invoices/2025/', 'invoices/2026/']);
+        await assert.rejects(
+            adapter.validate(`invoices/${'*'.repeat(4088)}`, undefined, { container: 'docs' }),
+            tooLong
+        );
+        await assert.rejects(adapter.describe('docs/invoices', '*'.repeat(4097), noLimit), tooLong);
+        // a megabyte of pattern, which every name of a listing was held against, is refused before anything is listed
+        const started = performance.now();
+        await assert.rejects(adapter.validate('*a'.repeat(500_000), undefined, { container: 'docs' }), tooLong);
+        await assert.rejects(adapter.describe('docs/invoices', '*'.repeat(1_000_000), noLimit), tooLong);
+        await assert.rejects(adapter.describe(undefined, '?'.repeat(1_000_000), noLimit), tooLong);
+        const took = performance.now() - started;
+        assert.ok(took < 500, `the three refusals took ${took.toFixed(0)} ms`);
     });
 });

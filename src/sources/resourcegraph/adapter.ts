@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { ResourceGraphSourceConfig } from '../../config/sources.ts';
 import { PeriscopeError, WireGuardError } from '../../core/errors.ts';
 import { compileFilter } from '../../core/glob.ts';
+import { filterInTurns } from '../../core/turns.ts';
 import type {
     DocumentStream,
     ExecutionContext,
@@ -153,6 +154,8 @@ export class ResourceGraphAdapter implements SourceAdapter {
                 headers: { authorization: `Bearer ${await this.#token()}`, 'content-type': 'application/json' },
                 body: request,
                 signal: AbortSignal.any([signal, AbortSignal.timeout(remaining(deadline))]),
+                // the token and the query go to the configured address and nowhere it points to
+                redirect: 'error',
             });
             const body = parseBody(await response.text());
             if (response.status === 429 && attempt < MAX_THROTTLE_RETRIES) {
@@ -249,9 +252,9 @@ export class ResourceGraphAdapter implements SourceAdapter {
         if (!path) {
             return {
                 level: 'tables',
-                tables: Object.entries(RESOURCE_GRAPH_TABLES)
-                    .filter(([table]) => matches(table))
-                    .map(([table, contents]) => ({ table, contents })),
+                tables: (
+                    await filterInTurns(Object.entries(RESOURCE_GRAPH_TABLES), ([table]) => matches(table), signal)
+                ).map(([table, contents]) => ({ table, contents })),
             };
         }
         const table = path.toLowerCase();
@@ -262,7 +265,9 @@ export class ResourceGraphAdapter implements SourceAdapter {
             signal,
             Date.now() + DESCRIBE_TIMEOUT_MS
         )) {
-            for (const row of rows) if (matches(String(row.type))) types.push({ type: row.type, rows: row.rows });
+            for (const row of await filterInTurns(rows, (row) => matches(String(row.type)), signal)) {
+                types.push({ type: row.type, rows: row.rows });
+            }
         }
         return { level: 'table', table, types };
     }

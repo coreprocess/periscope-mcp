@@ -1,12 +1,27 @@
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { before, describe, it } from 'node:test';
-import { QueryRejectedError, WireGuardError } from '../../src/core/errors.ts';
+import { isPeriscopeError, QueryRejectedError, WireGuardError } from '../../src/core/errors.ts';
 import { isAllowedCosmosRequest } from '../../src/sources/cosmos/guard.ts';
 import { isAllowedKimRequest } from '../../src/sources/kim/client.ts';
 import { analyzeKimQuery, lexKim } from '../../src/sources/kim/guard.ts';
 import { literalOf, nodePage, planKimQuery, recordPage } from '../../src/sources/kim/query.ts';
-import { checkOwnResourceOnly, crossResourceCall, lexKql } from '../../src/sources/loganalytics/guard.ts';
+import {
+    checkOwnResourceOnly,
+    checkWithinReach,
+    crossResourceCalls,
+    namedWorkspaces,
+} from '../../src/sources/loganalytics/guard.ts';
+import { PARSER_LAYER_LISTS } from '../../src/sources/loganalytics/guard-parser.ts';
+import { TEXT_LAYER_LISTS, writtenCrossResourceCalls } from '../../src/sources/loganalytics/guard-text.ts';
+import {
+    CheckUnavailableError,
+    MAX_NESTING,
+    MAX_WAITING,
+    nestingOf,
+    ParserQueue,
+    readInWorker,
+} from '../../src/sources/loganalytics/parser.ts';
 import { checkReadOnlyStatement as checkTsql, lex as lexTsql } from '../../src/sources/mssql/lexer.ts';
 import { BUILTIN_FUNCTIONS, PAREN_KEYWORDS } from '../../src/sources/mysql/functions.ts';
 import { credentialOf, namesOfPlainView, type Run, readServer } from '../../src/sources/mysql/inventory.ts';
@@ -34,6 +49,41 @@ import {
 } from '../../src/sources/rest/guard.ts';
 import { isAllowedSftpPacket, writeSftpPacket } from '../../src/sources/sftp/protocol.ts';
 import { guardSshProtocol, hostKeyFingerprint, isHostKeyFingerprint } from '../../src/sources/ssh/guard.ts';
+import {
+    savedFunctionQueries,
+    spellingsReadDifferently,
+    textsReadAgainAndAgain,
+    waysOutOnlyTheParserSees,
+    waysOutWithoutSuchACall,
+} from '../helpers/kql-attacks.ts';
+import { parserLayerReads } from '../helpers/parser-layer.ts';
+
+/**
+ * Fails where a text sixteen times as long takes a reader far more than sixteen times as long: 256 times where it
+ * starts anew from many places of the text. Measured between 5,000 and 80,000 characters, where a reader that
+ * passes over the text once came to 17 times at most on a busy machine and the ones this replaced to 230 and more.
+ * Of several runs the shortest counts, which is the one least disturbed by what else the machine does; below half
+ * a millisecond the clock says little, and a run of a second says enough.
+ */
+const assertReadOnce = (what: string, read: (text: string) => unknown, textOf: (chars: number) => string): void => {
+    const timeOf = (text: string): number => {
+        let shortest = Number.POSITIVE_INFINITY;
+        for (let run = 0; run < 5; run++) {
+            const started = performance.now();
+            read(text);
+            const took = performance.now() - started;
+            shortest = Math.min(shortest, took);
+            if (took > 1000) break;
+        }
+        return shortest;
+    };
+    const short = timeOf(textOf(5000));
+    const long = timeOf(textOf(80_000));
+    assert.ok(
+        long / Math.max(short, 0.5) < 64,
+        `${what}: ${long.toFixed(1)} ms for 80,000 characters, ${short.toFixed(1)} ms for 5,000`
+    );
+};
 
 describe('postgres syntax-tree guard', () => {
     before(() => ensureParser());
@@ -330,7 +380,7 @@ describe('oracle lexer and statement filter', () => {
 
     it('collects the names a statement refers to as dotted chains, without column aliases', () => {
         assert.deepEqual(
-            check('SELECT d.id AS vertrag, x "Alias", pkg.f, CAST(1 AS t_num) FROM oasis . dokument d, "Own"."Tab"')
+            check('SELECT d.id AS total, x "Alias", pkg.f, CAST(1 AS t_num) FROM sales . invoices d, "Own"."Tab"')
                 .references,
             [
                 ['SELECT'],
@@ -343,13 +393,13 @@ describe('oracle lexer and statement filter', () => {
                 ['AS'],
                 ['T_NUM'],
                 ['FROM'],
-                ['OASIS', 'DOKUMENT'],
+                ['SALES', 'INVOICES'],
                 ['D'],
                 ['Own', 'Tab'],
             ]
         );
         // an alias without AS, or an AS before anything but "," or FROM, still counts as a name
-        assert.deepEqual(check('SELECT 1 vertrag FROM dual').references, [['SELECT'], ['VERTRAG'], ['FROM'], ['DUAL']]);
+        assert.deepEqual(check('SELECT 1 total FROM dual').references, [['SELECT'], ['TOTAL'], ['FROM'], ['DUAL']]);
     });
 
     it('accepts reading statements and strips one terminator', () => {
@@ -417,6 +467,32 @@ describe('oracle lexer and statement filter', () => {
 
     it('allows database links only when configured', () => {
         checkReadOnlyStatement('SELECT * FROM t@remote', { allowDbLinks: true });
+    });
+
+    it('drops the slash line that ends a statement in SQL*Plus, and only that', () => {
+        const statement = 'SELECT 4 / 2 FROM dual';
+        for (const end of ['\n/', '\n/  \n', ' \r\n \t/', '\n\n\u00a0\n /', ' \t\n\r/', ';\n/']) {
+            assert.equal(check(`${statement}${end}`).sql, statement, JSON.stringify(end));
+        }
+        // a slash that has no line of its own stays what it is in the statement
+        for (const sql of [`${statement} /`, `${statement}\r/`, `${statement}\n1 /`, `${statement}\n/ /`]) {
+            assert.equal(check(sql).sql, sql, JSON.stringify(sql));
+        }
+        // of two slash lines only the last one goes
+        assert.equal(check(`${statement}\n/\n/`).sql, `${statement}\n/`);
+    });
+
+    it('reads the blanks before a last slash once: the time grows with the text and no faster', () => {
+        assertReadOnce(
+            'line breaks before a word and a slash',
+            check,
+            (chars) => `SELECT 1 FROM dual${'\n'.repeat(chars)}x/`
+        );
+        assertReadOnce(
+            'blank lines before a slash line',
+            check,
+            (chars) => `SELECT 1 FROM dual${' \n'.repeat(chars / 2)}/`
+        );
     });
 });
 
@@ -777,6 +853,55 @@ describe('kim query check and wire allowlist', () => {
             lexKim('from https://kim.example.com/s/a--b -- comment\nwhere $.x == "a -- b" first 5').map((t) => t.type),
             ['word', 'url', 'word', 'punct', 'punct', 'word', 'punct', 'string', 'word', 'number']
         );
+    });
+
+    it('takes any scheme:// for a URL, from the letter it starts at to the next blank, bracket, comma or quote', () => {
+        const urls = (text: string): string[] =>
+            lexKim(text)
+                .filter((t) => t.type === 'url')
+                .map((t) => t.value);
+        assert.deepEqual(urls('from HTTPS://Kim.Example.com/s/a, (x+y.z-1://b)'), [
+            'HTTPS://Kim.Example.com/s/a',
+            'x+y.z-1://b',
+        ]);
+        // a scheme starts at a letter: the digit, the dot and the dash before it are tokens of their own
+        assert.deepEqual(urls('from 1a://b'), ['a://b']);
+        assert.deepEqual(urls('where $.a.b://c == 1'), ['a.b://c']);
+        assert.deepEqual(urls('from -a-b://c'), ['a-b://c']);
+        // a path of names without `://` behind it holds no URL, and neither does a scheme with nothing behind it
+        for (const text of [
+            'where $.a.b.c == 1',
+            'from a:/b',
+            'from a:// b',
+            'from a://',
+            'from (a://)',
+            'from ://b',
+        ]) {
+            assert.deepEqual(urls(text), [], text);
+        }
+        // after a URL the next one is found as well
+        assert.deepEqual(urls('at a://b c.d://e\nf-g://h'), ['a://b', 'c.d://e', 'f-g://h']);
+    });
+
+    it('notes a clause word that stands many times once each, and plans such a query', () => {
+        const analysis = check(`from ${origin}/s/o where $.a == 1 ${'first 5 '.repeat(3)}`);
+        assert.deepEqual(analysis.clauses.get('first'), [8, 10, 12]);
+        assert.deepEqual(analysis.clauses.get('where'), [2]);
+        assertReadOnce('one clause word again and again', check, (chars) => 'from '.repeat(chars / 5));
+        // more often than a call takes arguments
+        assert.equal(planKimQuery(check(`from ${origin}/s/o ${'first '.repeat(200_000)}`)).mode, 'single');
+        assert.equal(planKimQuery(check(`from ${origin}/s/o ${'pick $.a '.repeat(200_000)}`)).mode, 'nodes');
+    });
+
+    it('looks for a URL once in a path of names: the time grows with the text and no faster', () => {
+        assertReadOnce('a path of many names', lexKim, (chars) => `select a${'.a'.repeat(chars / 2)}`);
+        assertReadOnce(
+            'a path of many names with a URL at its end',
+            lexKim,
+            (chars) => `at a${'.a'.repeat(chars / 2)}://b`
+        );
+        assertReadOnce('schemes without a letter', lexKim, (chars) => `at ${'-://'.repeat(chars / 4)}`);
+        assertReadOnce('dashes and names before a URL', lexKim, (chars) => `at ${'-a'.repeat(chars / 2)}://b`);
     });
 
     it('takes constructor payloads verbatim and names in backticks', () => {
@@ -1269,60 +1394,39 @@ describe('ssh wire guard', () => {
 });
 
 describe('log analytics check for queries that stay in their workspace', () => {
-    it('reads strings, comments and bracketed names', () => {
-        const values = (kql: string): string[] => lexKql(kql).map((token) => `${token.kind}:${token.value}`);
-        assert.deepEqual(values('T | where a == "x\\"y" // workspace("b")\n| take 1'), [
-            'name:T',
-            'other:|',
-            'name:where',
-            'name:a',
-            'other:=',
-            'other:=',
-            'text:x"y',
-            'other:|',
-            'name:take',
-            'other:1',
-        ]);
-        assert.deepEqual(values(`print @"a""b", @'c:\\d', h"secret"`), [
-            'name:print',
-            'other:@',
-            'text:a"b',
-            'other:,',
-            'other:@',
-            'text:c:\\d',
-            'other:,',
-            'name:h',
-            'text:secret',
-        ]);
-        assert.deepEqual(values('print ```a\n"b```, ~~~c```d~~~'), [
-            'name:print',
-            'text:a\n"b',
-            'other:,',
-            'text:c```d',
-        ]);
-    });
+    const OTHER = '00000000-0000-0000-0000-000000000002';
 
-    it('lets queries through that only name what is in the workspace', () => {
+    it('lets queries through that only name what is in the workspace', async () => {
         for (const kql of [
             'AppRequests | where TimeGenerated > ago(1h) | summarize count() by AppRoleName',
             'union AppTraces, AppExceptions | take 10',
             'union withsource=_Table * | summarize rows = count() by _Table',
-            'search "workspace(" | take 5',
-            'AppTraces | where Message has "app(\'x\')" or Message == @"resource(""y"")"',
-            'AppTraces // workspace("other").AppTraces\n| take 1',
+            'AppTraces | where Message has "workspace" or Message == @"c:\\resource" | take 5',
+            'AppTraces // the workspace of the app\n| take 1',
             'AppTraces | extend app = AppRoleName, resource = _ResourceId | project app, resource, workspace = TenantId',
             'AppTraces | where isnotempty(resource) and app in ("a", "b")',
+            'AzureDiagnostics | where Resource == "VAULT" and ResourceId has "x" | summarize count() by Resource',
+            'AppTraces | where Properties.app == "shop" and tostring(Properties["resource"]) != ""',
             "let workspaceOf = (name: string) { strcat('ws-', name) }; print workspaceOf('a')",
-            'print ```workspace("other").AppTraces```',
-            "AppTraces | project ['app'], ['resource']",
+            "AppTraces | project ['app'], ['resource'], [\"Message\"]",
+            "['saved function']('a') | take 1",
             'AppRequests | summarize arg_max(TimeGenerated, *) by AppRoleName | extend database_name = "x"',
+            "AppTraces | where Message == \"a\\tb\\\"c\" and Message !contains 'x\\'y' | project ['Message']",
+            'let total = toscalar(AppRequests | count); AppRequests | summarize share = count() * 1.0 / total',
+            'datatable(a: string, b: dynamic) ["x", dynamic({"k": [1, 2]})] | mv-expand b.k',
+            'print ```a multi-line\nstring```, ~~~another~~~',
+            'AppTraces\r\n| where Message has "ä 日本 😀"\r\n\t| take 1',
+            'print datetime(2026-01-01), time(1h), guid(00000000-0000-0000-0000-000000000000), long(1), int(2)',
+            'AppTraces | where Message =~ "x" and Message !~ "y" and AppRoleName in~ ("a")',
         ]) {
-            assert.equal(crossResourceCall(kql), undefined, kql);
-            checkOwnResourceOnly(kql);
+            assert.deepEqual(await crossResourceCalls(kql), [], kql);
+            await checkOwnResourceOnly(kql);
+            // the queries people write are nested a few levels deep, far from the limit
+            assert.ok(nestingOf(kql) < MAX_NESTING / 20, kql);
         }
     });
 
-    it('rejects every way of naming another workspace, resource or service', () => {
+    it('rejects every way of naming another workspace, resource or service', async () => {
         const rejected: [string, string][] = [
             ['workspace("other").AppTraces | take 1', 'workspace'],
             ['union AppTraces, workspace("11111111-2222-3333-4444-555555555555").AppTraces', 'workspace'],
@@ -1338,33 +1442,743 @@ describe('log analytics check for queries that stay in their workspace', () => {
             ['AppTraces | join (workspace("other").AppTraces) on OperationId', 'workspace'],
             ['let other = workspace("other").AppTraces; other | take 1', 'workspace'],
             ['let f = () { app("billing").requests }; f()', 'app'],
-            ['WORKSPACE("other").AppTraces', 'workspace'],
+            ['let f = (name: string) { workspace(name).AppTraces }; f("other")', 'workspace'],
             ['workspace ("other").AppTraces', 'workspace'],
             ['workspace\n// a comment\n("other").AppTraces', 'workspace'],
+            ['workspace // a comment (with a parenthesis)\n("other").AppTraces', 'workspace'],
             ['workspace\t(@"other").AppTraces', 'workspace'],
+            ['workspace(name="other").AppTraces', 'workspace'],
             ["['workspace']('other').AppTraces", 'workspace'],
             ['["app"]("billing").requests', 'app'],
-            ["[ 'resource' ] ('x').Heartbeat", 'resource'],
             ['print "a" | union (workspace("other").AppTraces)', 'workspace'],
             ['print x = "// not a comment" | union workspace("other").AppTraces', 'workspace'],
             ['print x = @"a\\" | union workspace("other").AppTraces // "', 'workspace'],
             ['print ```a``` | union workspace("other").AppTraces', 'workspace'],
+            ['find in (workspace("other").AppTraces) where true', 'workspace'],
+            ['let other = materialize(workspace("other").AppTraces); other', 'workspace'],
+            ['restrict access to (workspace("other").*); AppTraces', 'workspace'],
+            ['AppTraces | invoke workspace("other")', 'workspace'],
         ];
         for (const [kql, name] of rejected) {
-            assert.equal(crossResourceCall(kql), name, kql);
-            assert.throws(() => checkOwnResourceOnly(kql), QueryRejectedError, kql);
+            assert.equal((await crossResourceCalls(kql))[0]?.name, name, kql);
+            await assert.rejects(checkOwnResourceOnly(kql), QueryRejectedError, kql);
         }
     });
 
-    it('rejects what it cannot read to the end', () => {
+    it('rejects one of the names with a capital letter before a parenthesis, which only a reader other than Kusto calls', async () => {
+        // Kusto reads a function of another name, the text reads a call: the two do not agree
+        for (const kql of ['WORKSPACE("other").AppTraces', 'Workspace("other").T', 'union App("billing").requests']) {
+            assert.deepEqual(await parserLayerReads(kql), { calls: [] }, kql);
+            assert.equal(writtenCrossResourceCalls(kql).length, 1, kql);
+            await assert.rejects(
+                checkOwnResourceOnly(kql),
+                (error: unknown) => error instanceof QueryRejectedError && error.message.includes('capital letter'),
+                kql
+            );
+            await assert.rejects(
+                checkWithinReach(kql, async () => undefined),
+                QueryRejectedError,
+                kql
+            );
+        }
+    });
+
+    it('rejects the spellings that Kusto and another reader split differently', async () => {
+        for (const [what, kql] of spellingsReadDifferently(OTHER)) {
+            await assert.rejects(checkOwnResourceOnly(kql), QueryRejectedError, what);
+        }
+    });
+
+    it('rejects them by the text alone, whatever the parser reads', () => {
+        // a parser that read no call here would be contradicted by a place the text shows, or the text is rejected
+        for (const [what, kql] of spellingsReadDifferently(OTHER)) {
+            let places: number[] | 'rejected' = 'rejected';
+            try {
+                places = writtenCrossResourceCalls(kql);
+            } catch (error) {
+                assert.ok(error instanceof QueryRejectedError, what);
+            }
+            assert.ok(places === 'rejected' || places.length > 0, what);
+        }
+    });
+
+    it('rejects a function called by a name that is not written plainly, whatever it calls', async () => {
+        for (const kql of [
+            "[ 'resource' ] ('x').Heartbeat",
+            "[@'saved function']('a')",
+            "['saved' 'function']('a')",
+            "['saved\\x20function']('a')",
+            '{saved}("a")',
+            "[' workspace']('other').AppTraces",
+            "['workspace ']('other').AppTraces",
+            "[' saved function ']('a')",
+            "['gespeicherte Größe']('a')",
+            "['work\u017fpace']('other').AppTraces",
+            '["w\u043erkspace"]("other").AppTraces',
+        ]) {
+            await assert.rejects(checkOwnResourceOnly(kql), QueryRejectedError, kql);
+        }
+    });
+
+    it('rejects what is not valid KQL, and what is no query', async () => {
         for (const kql of [
             'AppTraces | where Message == "unterminated',
             "AppTraces | where Message == 'line\nbreak'",
             'print ```never closed',
             'print ~~~never closed```',
             'print @"never closed""',
+            'AppTraces | where',
+            'AppTraces | take 1)',
+            'union (workspace)("other").AppTraces',
+            'union workspace "other"',
+            '.show tables',
+            '// a comment first\n.show tables',
+            `// a comment first\n.set-or-append T <| workspace("${OTHER}").T`,
+            'workſpace("other").AppTraces',
         ]) {
-            assert.throws(() => checkOwnResourceOnly(kql), QueryRejectedError, kql);
+            await assert.rejects(checkOwnResourceOnly(kql), QueryRejectedError, kql);
         }
+    });
+
+    it('rejects characters that cannot be seen or that only some readers take for a blank', async () => {
+        for (const character of ['\r', '\u0000', '\u000b', '\u000c', '\u0085', '\u00a0', '\u00ad', '\u1680']) {
+            await assert.rejects(checkOwnResourceOnly(`AppTraces |${character} take 1`), QueryRejectedError);
+        }
+        for (const character of ['\u180e', '\u2003', '\u200b', '\u200d', '\u2028', '\u2029', '\u2060', '\u3000']) {
+            await assert.rejects(
+                checkOwnResourceOnly(`AppTraces | where Message == "${character}"`),
+                QueryRejectedError
+            );
+        }
+        await assert.rejects(checkOwnResourceOnly('AppTraces | where Message == "\ud83d"'), QueryRejectedError);
+        await assert.rejects(
+            checkOwnResourceOnly('AppTraces |\u200b take 1'),
+            (error: unknown) => error instanceof QueryRejectedError && error.message.includes('U+200B')
+        );
+    });
+
+    it('turns down text that only looks like such a call: in a string, in a comment, after a column of that name', async () => {
+        // the price of the second layer, which does not know what a string or a comment is
+        for (const kql of [
+            'search "workspace(" | take 5',
+            'AppTraces | where Message has "app(\'x\')" or Message == @"resource(""y"")"',
+            'AppTraces // workspace("other").AppTraces\n| take 1',
+            'print ```workspace("other").AppTraces```',
+            'AppTraces | where Message has "\'](" or Message has "[x]("',
+            'AppTraces | where Message matches regex @"[^""](a)"',
+            'AppTraces | where Message has "}("',
+            'AppTraces | extend app = (AppRoleName)',
+            'AzureDiagnostics | where Resource == ("VAULT")',
+            'AzureDiagnostics | summarize count() by Resource, (bin(TimeGenerated, 1h))',
+            // and text that only looks like one of the other constructs
+            'AppTraces | where Message has "externaldata ("',
+            'AppTraces // we evaluate the python output\n| take 1',
+            'AppTraces | where Message has "macro-expand"',
+            'AppTraces | where Message has "graph("',
+            'AppTraces | where Message has "__init__("',
+            'AppTraces | where Message has "alias database"',
+            'AppTraces // the identity (managed) of the app\n| take 1',
+            // a column named like one of the functions cannot be indexed, nor be a value on its own
+            'AppTraces | extend name = app["name"]',
+            'AppTraces | extend head = resource[0]',
+            'AzureDiagnostics | extend head = Resource[0]',
+            'let app = "shop"; let name = app; AppTraces | where AppRoleName == name',
+            // a value named like one of the functions is accepted behind a pipe only
+            'let app = "shop"; print strcat(app, "-a")',
+            'let scale = (resource: string) { strcat(resource, "-a") }; print scale("x")',
+            // a hint between evaluate and its plugin is a word the text layer does not know
+            'AppTraces | evaluate hint.distribution=per_node bag_unpack(Properties)',
+        ]) {
+            await assert.rejects(checkOwnResourceOnly(kql), QueryRejectedError, kql);
+        }
+    });
+
+    it('rejects every way out that calls none of the seven functions, in each layer by itself', async () => {
+        for (const [what, kql] of waysOutWithoutSuchACall(OTHER)) {
+            await assert.rejects(checkOwnResourceOnly(kql), QueryRejectedError, what);
+            assert.throws(() => writtenCrossResourceCalls(kql), QueryRejectedError, `${what}: the text layer`);
+            assert.ok('rejected' in (await parserLayerReads(kql)), `${what}: the parser layer`);
+        }
+    });
+
+    it('rejects what only the parser layer sees, because the text does not tell it from a harmless query', async () => {
+        for (const [what, kql] of waysOutOnlyTheParserSees(OTHER)) {
+            await assert.rejects(checkOwnResourceOnly(kql), QueryRejectedError, what);
+            await assert.rejects(
+                checkWithinReach(kql, async () => undefined),
+                QueryRejectedError,
+                what
+            );
+            assert.ok('rejected' in (await parserLayerReads(kql)), `${what}: the parser layer`);
+            assert.deepEqual(writtenCrossResourceCalls(kql), [], `${what}: the text layer sees nothing`);
+        }
+    });
+
+    it('accepts a column named like one of the seven functions where a column can be meant', async () => {
+        for (const kql of [
+            'AzureDiagnostics | extend r = tostring(Resource) | summarize count() by Resource',
+            'AppTraces | where isnotempty(app) and resource != "" | project app, cluster, database',
+            'AuditLogs | extend name = InitiatedBy.app["displayName"], id = tostring(InitiatedBy.app.appId)',
+            'AuditLogs | extend name = tostring(InitiatedBy["app"]["displayName"])',
+            'AppTraces | extend head = Properties.resource[0], name = parse_json(Message).app["name"]',
+            'AppTraces | join kind=inner (AppRequests | where isnotempty(app)) on app',
+            'let app = "shop"; AppTraces | where AppRoleName == app',
+            'let named = (resource: string) { AppTraces | where _ResourceId has resource }; named("x")',
+            'AppTraces | where Message matches regex @"\\d{3}(-\\d{2,})?[a-z](x)" and Message matches regex "a{2,5}(b)"',
+            'AppTraces | where Message has "[0-9](a)" or Message has @"[a-f\\d](b)"',
+        ]) {
+            assert.deepEqual(await crossResourceCalls(kql), [], kql);
+            assert.deepEqual(await parserLayerReads(kql), { calls: [] }, kql);
+        }
+    });
+
+    it('accepts table() and materialized_view() with a plain name only', async () => {
+        for (const kql of [
+            'table("AppTraces") | take 1',
+            "union table('AppTraces'), table(\"App_Requests_CL\", 'all')",
+            'table ( "AppTraces" , "hotcache" ) | take 1',
+            'materialized_view("Daily") | union materialized_view(\'Daily\', 10m)',
+            "['table']('AppTraces') | take 1",
+            // prose in a comment is no call
+            'AppTraces // join with the lookup table (optional)\n| take 1',
+        ]) {
+            assert.deepEqual(await crossResourceCalls(kql), [], kql);
+        }
+        for (const kql of [
+            `table("workspace('${OTHER}').T")`,
+            `table("workspace\\u0028'${OTHER}').T")`,
+            `table(@"workspace(""${OTHER}"").T")`,
+            `table(strcat("work", "space('${OTHER}').T"))`,
+            'let f = (name: string) { table(name) }; f("AppTraces")',
+            'table("AppTraces", "all", "x")',
+            'table("AppTraces", strcat("a", "ll"))',
+            'table("App Traces")',
+            'table()',
+            `materialized_view("cluster('${OTHER}').database('d').V")`,
+            'materialized_view("Daily", "all")',
+            `['table']("workspace('${OTHER}').T")`,
+            `table // a name\n("workspace('${OTHER}').T")`,
+            `table ("workspace('${OTHER}').T")`,
+        ]) {
+            await assert.rejects(checkOwnResourceOnly(kql), QueryRejectedError, kql);
+            assert.throws(() => writtenCrossResourceCalls(kql), QueryRejectedError, `${kql}: the text layer`);
+            assert.ok('rejected' in (await parserLayerReads(kql)), `${kql}: the parser layer`);
+        }
+    });
+
+    it('accepts the plugins that only compute on the rows they are given', async () => {
+        for (const kql of [
+            'AppTraces | evaluate bag_unpack(Properties)',
+            'AppTraces | evaluate bag_unpack(Properties) : (Message: string, app: string)',
+            'AppTraces | evaluate pivot(AppRoleName, count(), SeverityLevel)',
+            'AppTraces | project AppRoleName, SeverityLevel | evaluate autocluster()',
+            'AppTraces\n| evaluate\n    narrow()',
+            'AppRequests | evaluate activity_counts_metrics(UserId, TimeGenerated, ago(7d), now(), 1d)',
+            'AppTraces | evaluate ipv4_lookup(datatable(network: string) ["10.0.0.0/8"], ClientIP, network)',
+        ]) {
+            assert.deepEqual(await crossResourceCalls(kql), [], kql);
+        }
+    });
+
+    it('accepts a function that is saved in the workspace, into which it does not see', async () => {
+        for (const kql of savedFunctionQueries) assert.deepEqual(await crossResourceCalls(kql), [], kql);
+    });
+
+    it('rejects a word with two underscores in front wherever the parser reads one', async () => {
+        for (const kql of ['union __crossCluster=true AppTraces', 'AppTraces | project __secret', 'print __x = 1']) {
+            await assert.rejects(checkOwnResourceOnly(kql), QueryRejectedError, kql);
+        }
+        // in a string it is text like any other
+        await checkOwnResourceOnly('AppTraces | where Message has "__init__" | take 1');
+    });
+
+    it('holds the same lists in both layers, which share none', () => {
+        const sorted = (names: string[]): string[] => [...names].sort();
+        assert.deepEqual(
+            sorted(TEXT_LAYER_LISTS.crossResourceFunctions),
+            sorted(PARSER_LAYER_LISTS.crossResourceFunctions)
+        );
+        assert.deepEqual(sorted(TEXT_LAYER_LISTS.allowedPlugins), sorted(PARSER_LAYER_LISTS.allowedPlugins));
+        assert.deepEqual(sorted(TEXT_LAYER_LISTS.rejectedPlugins), sorted(PARSER_LAYER_LISTS.rejectedPlugins));
+        assert.deepEqual(sorted(TEXT_LAYER_LISTS.functionsOfAName), sorted(PARSER_LAYER_LISTS.functionsOfAName));
+        const rejectedInText = [...TEXT_LAYER_LISTS.rejectedBeforeParenthesis, ...TEXT_LAYER_LISTS.rejectedWords];
+        for (const name of [...PARSER_LAYER_LISTS.rejectedFunctions, ...PARSER_LAYER_LISTS.rejectedNames]) {
+            assert.ok(rejectedInText.includes(name), name);
+        }
+        // no plugin is both accepted behind evaluate and rejected as a call
+        for (const name of TEXT_LAYER_LISTS.rejectedPlugins) {
+            assert.equal(TEXT_LAYER_LISTS.allowedPlugins.includes(name), false, name);
+        }
+        assert.deepEqual(TEXT_LAYER_LISTS.rejectedStatements, ['alias database', 'declare pattern']);
+    });
+
+    it('reads a text once, however it is made: twice the text takes the text layer twice the time', () => {
+        /** The shortest of several runs, which is the one least disturbed by what else the machine does. */
+        const timeOf = (kql: string): number => {
+            let shortest = Number.POSITIVE_INFINITY;
+            for (let run = 0; run < 7; run++) {
+                const started = performance.now();
+                assert.deepEqual(writtenCrossResourceCalls(kql), []);
+                shortest = Math.min(shortest, performance.now() - started);
+            }
+            return shortest;
+        };
+        const sizes = [25_000, 50_000, 100_000];
+        const shapes = sizes.map((chars) => textsReadAgainAndAgain(chars));
+        for (const [index, [what]] of (shapes[0] ?? []).entries()) {
+            const [small, middle, large] = shapes.map((ofSize) => timeOf(ofSize[index]?.[1] ?? ''));
+            assert.ok(small !== undefined && middle !== undefined && large !== undefined);
+            const times = `${what}: ${[small, middle, large].map((ms) => ms.toFixed(1)).join(', ')} ms for ${sizes.join(', ')} characters`;
+            // four times the text: four times the time where each place is read once, sixteen times where the
+            // reading starts anew at every word. Below half a millisecond the clock says little.
+            assert.ok(large / Math.max(small, 0.5) < 8, times);
+            // twice the text: twice the time, or four times
+            assert.ok(large / Math.max(middle, 0.5) < 3, times);
+        }
+    });
+
+    it('rejects a query that is too long or too deeply nested without parsing it', async () => {
+        await assert.rejects(
+            checkOwnResourceOnly(`AppTraces | where Message in (${'"a", '.repeat(20_000)}"a")`),
+            (error: unknown) => error instanceof QueryRejectedError && error.message.includes('longer than')
+        );
+        const brackets: [string, string][] = [
+            ['(', ')'],
+            ['[', ']'],
+            ['{', '}'],
+        ];
+        for (const [open, close] of brackets) {
+            const deep = `print dynamic(${open.repeat(MAX_NESTING)}${close.repeat(MAX_NESTING)})`;
+            const started = Date.now();
+            await assert.rejects(
+                readInWorker(deep),
+                (error: unknown) => error instanceof QueryRejectedError && error.message.includes('levels deep')
+            );
+            assert.ok(Date.now() - started < 50, 'rejected before the parser saw it');
+        }
+        // nesting as deep as the limit is parsed
+        const allowed = `print ${'('.repeat(MAX_NESTING - 1)}1${')'.repeat(MAX_NESTING - 1)}`;
+        assert.deepEqual(await crossResourceCalls(allowed), []);
+    });
+});
+
+describe('log analytics parser in its worker thread', () => {
+    /** Passes the size checks and takes the parser seconds. */
+    const SLOW = `AppTraces | where ${'a == 1 and '.repeat(8000)}a == 1`;
+
+    it('does not load the parser into the thread that serves requests', async () => {
+        const { loadKusto } = await import('../../src/sources/loganalytics/kusto.ts');
+        assert.throws(() => loadKusto(), /worker thread only/);
+        await crossResourceCalls('AppTraces | take 1');
+        assert.equal(Object.hasOwn(globalThis, 'Kusto'), false);
+        assert.equal(Object.hasOwn(globalThis, 'Bridge'), false);
+    });
+
+    it('rejects a query the parser does not finish in time, and reads the next one with a new worker', async () => {
+        await crossResourceCalls('AppTraces | take 1');
+        const started = Date.now();
+        await assert.rejects(
+            readInWorker(SLOW, '', 100),
+            (error: unknown) => error instanceof QueryRejectedError && error.message.includes('too long to check')
+        );
+        assert.ok(Date.now() - started < 1000, 'the query was given up at its limit');
+        assert.deepEqual(await crossResourceCalls('AppTraces | take 1'), []);
+        await assert.rejects(checkOwnResourceOnly(`union workspace("${'0'.repeat(8)}").T`), QueryRejectedError);
+    });
+
+    it('rejects the texts the parser itself fails on', async () => {
+        // two texts the library throws on, found by the long differential run (seed 20261228)
+        const faults = [
+            'wo{rkspace }// c\n("00000000-0000-0000-0000-000000000002").T',
+            'T | evaluate hint.distribution={\np}er_node pivot(a, count())',
+        ];
+        for (const kql of faults) {
+            assert.ok('rejected' in (await parserLayerReads(kql)), kql);
+            await assert.rejects(checkOwnResourceOnly(kql), QueryRejectedError, kql);
+            await assert.rejects(
+                checkWithinReach(kql, async () => undefined),
+                QueryRejectedError,
+                kql
+            );
+            assert.deepEqual(await crossResourceCalls('AppTraces | take 1'), []);
+        }
+    });
+
+    it('keeps the thread that serves requests free while the parser works', async () => {
+        await crossResourceCalls('AppTraces | take 1');
+        let longestPause = 0;
+        let last = performance.now();
+        const ticking = setInterval(() => {
+            const now = performance.now();
+            longestPause = Math.max(longestPause, now - last);
+            last = now;
+        }, 5);
+        const slow = await Promise.allSettled([SLOW, SLOW, SLOW].map((kql) => readInWorker(kql, '', 300)));
+        clearInterval(ticking);
+        assert.deepEqual(
+            slow.map((outcome) => outcome.status),
+            ['rejected', 'rejected', 'rejected']
+        );
+        assert.ok(longestPause < 200, `the thread stood still for ${Math.round(longestPause)} ms`);
+    });
+
+    it('reads a text that is made to be read again and again in the worker, and leaves this thread free', async () => {
+        await crossResourceCalls('AppTraces | take 1');
+        let longestPause = 0;
+        let last = performance.now();
+        const ticking = setInterval(() => {
+            const now = performance.now();
+            longestPause = Math.max(longestPause, now - last);
+            last = now;
+        }, 5);
+        const outcomes = await Promise.allSettled(
+            textsReadAgainAndAgain(98_000).map(([, kql]) => crossResourceCalls(kql))
+        ).finally(() => clearInterval(ticking));
+        for (const [index, outcome] of outcomes.entries()) {
+            // each is harmless; on a machine that is busy the parser may not get through one in its time
+            const givenUp =
+                outcome.status === 'rejected' &&
+                outcome.reason instanceof QueryRejectedError &&
+                outcome.reason.message.includes('too long to check');
+            assert.ok(givenUp || (outcome.status === 'fulfilled' && outcome.value.length === 0), `text ${index}`);
+        }
+        assert.ok(longestPause < 200, `the thread stood still for ${Math.round(longestPause)} ms`);
+    });
+
+    it('lets only so many queries wait for the parser', async () => {
+        const asked = MAX_WAITING + 8;
+        const outcomes = await Promise.allSettled(
+            Array.from({ length: asked }, (_, index) => readInWorker(`AppTraces | take ${index + 1}`))
+        );
+        const turnedAway = outcomes.filter(
+            (outcome) =>
+                outcome.status === 'rejected' &&
+                isPeriscopeError(outcome.reason) &&
+                outcome.reason.code === 'limit_exceeded'
+        );
+        const read = outcomes.filter((outcome) => outcome.status === 'fulfilled');
+        assert.equal(read.length + turnedAway.length, asked);
+        // one may be with the parser already, the others wait
+        assert.ok(turnedAway.length === 7 || turnedAway.length === 8, `${turnedAway.length} were turned away`);
+        assert.deepEqual(await crossResourceCalls('AppTraces | take 1'), []);
+    });
+});
+
+describe('log analytics queue before the parser', () => {
+    const helper = (name: string): URL => new URL(`../helpers/${name}`, import.meta.url);
+    const standIn = (): ParserQueue => new ParserQueue(helper('reader-worker.ts'));
+    const turnedAway = (outcome: PromiseSettledResult<unknown>): boolean =>
+        outcome.status === 'rejected' &&
+        outcome.reason instanceof CheckUnavailableError &&
+        outcome.reason.code === 'limit_exceeded';
+
+    it('lets the callers take turns, however many queries one of them has waiting', async () => {
+        const queue = standIn();
+        const served: string[] = [];
+        const ask = (caller: string, name: string): Promise<void> =>
+            queue.read('wait 5', caller, 1000).then(() => {
+                served.push(name);
+            });
+        await Promise.all([
+            ...['a1', 'a2', 'a3', 'a4', 'a5'].map((name) => ask('a', name)),
+            ask('b', 'b1'),
+            ask('c', 'c1'),
+            ask('b', 'b2'),
+        ]);
+        assert.deepEqual(served, ['a1', 'b1', 'c1', 'a2', 'b2', 'a3', 'a4', 'a5']);
+    });
+
+    it('reads the query of a caller who comes to wait before the next one of the caller it is reading for', async () => {
+        const queue = standIn();
+        await queue.read('ok', 'a', 1000);
+        const served: string[] = [];
+        const ask = (caller: string, name: string, kql: string): Promise<void> =>
+            queue.read(kql, caller, 1000).then(() => {
+                served.push(name);
+            });
+        // the worker reads a1 while the others come to wait
+        await Promise.all([
+            ask('a', 'a1', 'wait 100'),
+            ask('a', 'a2', 'ok'),
+            ask('a', 'a3', 'ok'),
+            ask('b', 'b1', 'ok'),
+            ask('c', 'c1', 'ok'),
+            ask('b', 'b2', 'ok'),
+        ]);
+        assert.deepEqual(served, ['a1', 'b1', 'c1', 'a2', 'b2', 'a3']);
+    });
+
+    it('makes the caller with the most waiting give way in a full queue', async () => {
+        const queue = standIn();
+        const own = Array.from({ length: MAX_WAITING }, () => queue.read('wait 1', 'many', 1000));
+        const others = [queue.read('ok', 'one', 1000), queue.read('ok', 'two', 1000)];
+        // the one with the most waiting cannot add to them
+        const more = queue.read('ok', 'many', 1000);
+        const outcomes = await Promise.allSettled([...own, ...others, more]);
+        assert.deepEqual(outcomes.map(turnedAway), [
+            ...Array.from({ length: MAX_WAITING - 2 }, () => false),
+            true,
+            true,
+            false,
+            false,
+            true,
+        ]);
+    });
+
+    it('turns a caller away where every caller that waits has as few waiting', async () => {
+        const queue = standIn();
+        const waiting = Array.from({ length: MAX_WAITING }, (_, index) => queue.read('ok', `caller ${index}`, 1000));
+        const late = await Promise.allSettled([queue.read('ok', 'late', 1000)]);
+        assert.deepEqual(late.map(turnedAway), [true]);
+        assert.equal((await Promise.all(waiting)).length, MAX_WAITING);
+    });
+
+    it('answers a query the parser failed on and one that takes too long, and reads the next with a new worker', async () => {
+        const queue = standIn();
+        await assert.rejects(
+            queue.read('fail', 'a', 1000),
+            (error: unknown) => error instanceof QueryRejectedError && error.message.includes('parser failed')
+        );
+        assert.deepEqual(await queue.read('ok', 'a', 1000), { calls: [] });
+        await assert.rejects(
+            queue.read('wait 2000', 'a', 50),
+            (error: unknown) => error instanceof QueryRejectedError && error.message.includes('too long to check')
+        );
+        assert.deepEqual(await queue.read('ok', 'a', 1000), { calls: [] });
+    });
+
+    it('answers every query that waits when the parser cannot be loaded', async () => {
+        const queue = new ParserQueue(helper('unloadable-worker.ts'));
+        const outcomes = await Promise.allSettled(['a', 'a', 'b'].map((caller) => queue.read('ok', caller, 1000)));
+        for (const outcome of outcomes) {
+            assert.ok(
+                outcome.status === 'rejected' &&
+                    outcome.reason instanceof CheckUnavailableError &&
+                    outcome.reason.code === 'internal' &&
+                    outcome.reason.message === 'The KQL parser could not be loaded'
+            );
+        }
+    });
+});
+
+describe('log analytics guard for a query that came through a source group', () => {
+    const ONE = '00000000-0000-0000-0000-000000000001';
+    const TWO = '00000000-0000-0000-0000-000000000002';
+    const RESOURCE =
+        '/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/rg/providers/microsoft.operationalinsights/workspaces/one';
+    /** What a group covers, as the guard asks for it: the first of the names that is outside. */
+    const covering =
+        (...covered: string[]) =>
+        async (names: string[]): Promise<string | undefined> =>
+            names.find((name) => !covered.includes(name));
+    const reach = covering(ONE, RESOURCE);
+
+    it('reads which workspaces a query names', async () => {
+        assert.deepEqual(await namedWorkspaces('AppTraces | take 1'), []);
+        assert.deepEqual(
+            await namedWorkspaces(
+                `union workspace("${ONE}").T, workspace('${TWO.toUpperCase()}').T, workspace("${ONE}").U`
+            ),
+            [ONE, TWO]
+        );
+        for (const kql of [
+            'app("billing").requests',
+            `workspace("${ONE}").T | union adx("https://example.com/db").T`,
+            'let w = "x"; workspace(w).T',
+            `workspace(strcat("${ONE}")).T`,
+            `workspace("${ONE}", "x").T`,
+            'workspace().T',
+        ]) {
+            assert.equal(await namedWorkspaces(kql), 'unrestricted', kql);
+        }
+        // a literal with an escape is not taken by its looks
+        assert.equal(await namedWorkspaces(`workspace("${ONE.replace('0', '\\0')}").T`), 'unrestricted');
+    });
+
+    it('never says that a query names nothing when it could not tell', async () => {
+        // whoever asks takes a query that was rejected here for one that may name anything
+        for (const kql of ['print "never closed', 'print x = "workspace(\'other\')"', '.show tables']) {
+            await assert.rejects(namedWorkspaces(kql), QueryRejectedError, kql);
+        }
+        // nor for a query that goes out without one of the seven functions
+        for (const [what, kql] of waysOutWithoutSuchACall(TWO)) {
+            await assert.rejects(namedWorkspaces(kql), QueryRejectedError, what);
+        }
+        for (const [what, kql] of spellingsReadDifferently(TWO)) {
+            let named: string[] | 'unrestricted' = 'unrestricted';
+            try {
+                named = await namedWorkspaces(kql);
+            } catch (error) {
+                assert.ok(error instanceof QueryRejectedError, what);
+            }
+            assert.ok(named === 'unrestricted' || named.includes(TWO), what);
+        }
+    });
+
+    it('passes a query that stays in its workspace without asking what the group covers', async () => {
+        const never = async (): Promise<string | undefined> => {
+            throw new Error('not asked');
+        };
+        assert.deepEqual(await checkWithinReach('AppTraces | where Message has "workspace" | take 1', never), []);
+        assert.deepEqual(await checkWithinReach('AppTraces | extend workspace = "x", app = 1', never), []);
+    });
+
+    it('passes workspace() with the ID or resource ID of a workspace the group covers, however it is written', async () => {
+        for (const kql of [
+            `workspace("${ONE}").AppTraces | take 1`,
+            `workspace('${ONE.toUpperCase()}').AppTraces`,
+            `workspace ( "${ONE}" ) . AppTraces`,
+            `['workspace']("${ONE}").AppTraces`,
+            `["workspace"] ("${ONE}").AppTraces`,
+            `workspace // the other one\n("${ONE}").AppTraces`,
+            `union AppTraces, workspace("${ONE}").AppTraces, workspace("${ONE}").AppRequests`,
+            `let other = workspace("${ONE}").AppTraces; other | take 1`,
+        ]) {
+            assert.deepEqual(await checkWithinReach(kql, reach), [ONE], kql);
+        }
+        assert.deepEqual(
+            await checkWithinReach(
+                `workspace("${RESOURCE.toUpperCase()}").T | join (workspace("${ONE}").U) on Id`,
+                reach
+            ),
+            [RESOURCE, ONE]
+        );
+    });
+
+    it('rejects every workspace the group does not cover and every other way out', async () => {
+        for (const kql of [
+            // another workspace, and one by a name: a name does not say which workspace is meant
+            `workspace("${TWO}").AppTraces`,
+            'workspace("one").AppTraces',
+            `union workspace("${ONE}").T, workspace("${TWO}").T`,
+            `workspace("${ONE}").T | join (workspace('${TWO}').T) on Id`,
+            `workspace("${RESOURCE}/tables/x").T`,
+            `workspace(" ${ONE}").T`,
+            `workspace("${ONE} ").T`,
+            `workspace("${ONE}\n").T`,
+            `workspace("${ONE.replace('-', '\\u002d')}").T`,
+            'workspace("*").T',
+            'workspace("").T',
+            // an argument that is not one string literal
+            `let w = "${TWO}"; workspace(w).T`,
+            `workspace(strcat("${ONE}", "")).T`,
+            `workspace("${ONE.slice(0, 10)}" "${ONE.slice(10)}").T`,
+            `workspace(h"${ONE}").T`,
+            `workspace(@"${ONE}").T`,
+            `workspace(\`\`\`${ONE}\`\`\`).T`,
+            `workspace(name="${ONE}").T`,
+            // a literal with an escape may say something else to Kusto than it seems to say here
+            `workspace("${ONE.replace('0', '\\0')}").T`,
+            `workspace("${RESOURCE.replace('/one', '/\\x6fne')}").T`,
+            `['work\\x73pace']("${TWO}").T`,
+            `['work\u017fpace']("${ONE}").T`,
+            `workspace("${ONE}", "${TWO}").T`,
+            `workspace(("${ONE}")).T`,
+            'workspace().T',
+            `workspace("${ONE}"`,
+            // every other function that reads from another place, also beside an allowed workspace
+            'app("billing").requests',
+            `workspace("${ONE}").T | union app("billing").requests`,
+            `resource("${RESOURCE}").Heartbeat`,
+            'adx("https://example.com/Samples").StormEvents',
+            'arg("").Resources',
+            `cluster("${ONE}").database("x").T`,
+            `database("${ONE}").T`,
+            `["app"]("${ONE}").requests`,
+            `workspace\n// workspace("${ONE}")\n("${TWO}").T`,
+            // a workspace the group covers beside text that only looks like a call
+            `workspace("${ONE}").T | where Message has "workspace("`,
+            // what is not valid KQL
+            `workspace("${ONE}").T | where Message == "unterminated`,
+        ]) {
+            await assert.rejects(checkWithinReach(kql, reach), QueryRejectedError, kql);
+        }
+    });
+
+    it('rejects the spellings that Kusto and another reader split differently', async () => {
+        // each of them names a workspace the group does not cover; none may pass as a query that names nothing
+        for (const [what, kql] of spellingsReadDifferently(TWO)) {
+            await assert.rejects(checkWithinReach(kql, reach), QueryRejectedError, what);
+        }
+        // with a workspace the group covers, each is rejected for its spelling or passes with that workspace
+        for (const [what, kql] of spellingsReadDifferently(ONE)) {
+            const named = await checkWithinReach(kql, reach).catch((error: unknown) => {
+                assert.ok(error instanceof QueryRejectedError, what);
+                return undefined;
+            });
+            assert.ok(named === undefined || named.join() === ONE, what);
+        }
+    });
+
+    it('rejects every way out that calls none of the seven functions, also beside a workspace the group covers', async () => {
+        for (const [what, kql] of waysOutWithoutSuchACall(TWO)) {
+            await assert.rejects(checkWithinReach(kql, reach), QueryRejectedError, what);
+        }
+        for (const [what, kql] of waysOutWithoutSuchACall(ONE)) {
+            await assert.rejects(checkWithinReach(kql, reach), QueryRejectedError, what);
+            await assert.rejects(
+                checkWithinReach(`workspace("${ONE}").T | union (${kql})`, reach),
+                QueryRejectedError,
+                what
+            );
+        }
+        for (const kql of savedFunctionQueries) assert.deepEqual(await checkWithinReach(kql, reach), [], kql);
+    });
+
+    it('rejects everything that names a workspace when the group covers none', async () => {
+        const nothing = covering();
+        await assert.rejects(checkWithinReach(`workspace("${ONE}").T`, nothing), QueryRejectedError);
+        assert.deepEqual(await checkWithinReach('AppTraces', nothing), []);
+    });
+
+    it('says of a resource ID that reads like a call that the workspace ID names the workspace as well', async () => {
+        // a resource group's name may hold parentheses and letters outside ASCII
+        const idOf = (group: string): string =>
+            `/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/${group}/providers/microsoft.operationalinsights/workspaces/logs`;
+        const everything = async (): Promise<string | undefined> => undefined;
+        for (const group of [
+            'rg-büro(1)',
+            'rg-app(1)',
+            'rg-app (1)',
+            'rg-workspace(1)',
+            'rg-externaldata(1)',
+            'rg-http_request(1)',
+            'rg-table(1)',
+        ]) {
+            await assert.rejects(
+                checkWithinReach(`workspace("${idOf(group)}").Heartbeat`, everything),
+                (error: unknown) =>
+                    error instanceof QueryRejectedError &&
+                    error.message.endsWith(
+                        'Where this text is part of the resource ID of a workspace, name the workspace by its workspace ID (the GUID) instead'
+                    ),
+                group
+            );
+        }
+        // parentheses alone refuse nothing, and a workspace ID holds nothing that could
+        for (const group of ['rg-logs(1)', 'rg-(app)', 'rg-büro']) {
+            assert.deepEqual(await checkWithinReach(`workspace("${idOf(group)}").Heartbeat`, everything), [
+                idOf(group),
+            ]);
+        }
+        assert.deepEqual(await checkWithinReach(`workspace("${ONE}").Heartbeat`, reach), [ONE]);
+        // and where a name is not covered or not plain, the answer names the workspace ID as the form that always works
+        for (const kql of ['workspace("logs-by-name").Heartbeat', 'workspace(strcat("a", "b")).Heartbeat']) {
+            await assert.rejects(
+                checkWithinReach(kql, reach),
+                (error: unknown) =>
+                    error instanceof QueryRejectedError &&
+                    error.message.includes('workspace ID (the GUID, the form that always works)'),
+                kql
+            );
+        }
+    });
+
+    it('does not repeat a long name in its answer', async () => {
+        const long = 'x'.repeat(5000);
+        await assert.rejects(
+            checkWithinReach(`workspace("${long}").T`, reach),
+            (error: unknown) => error instanceof QueryRejectedError && error.message.length < 400
+        );
     });
 });

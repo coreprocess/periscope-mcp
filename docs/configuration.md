@@ -33,10 +33,11 @@ All configuration comes from environment variables. For local use, `--env-file <
 | `PERISCOPE_RESULTS_PART_BYTES` | `16777216` | Target stored size of one result part; the first part closes early. With the default no part exceeds 30 MB, unless a single row does |
 | `PERISCOPE_SIGNING_KEY` | random per process | Secret (≥ 32 bytes) from which the keys for the `file` references of rows and for the OAuth tokens of `entra-broker` are derived. Required when replicas share an Azure result store and for `entra-broker`. Rotating it makes the `file` references of existing results invalid and signs everybody out |
 | `PERISCOPE_ARTIFACT_HOSTS` | none | The Lighttable hosts `export_result` may write to, comma-separated, see [Exports](#exports). Without it there is no export over http |
+| `PERISCOPE_CONFIGURATION` | `optional` | Whether a request has to carry a configuration of source groups, which a host keeps and sends ([configuration-extension.md](configuration-extension.md)). `optional`: a request without one gets a tool for each source, as without the extension. `required`: a request without one gets nothing. `http` only; with `stdio` Periscope refuses to start with `required` |
 | `PERISCOPE_READ_MAX_ROWS` | `500` | Maximum rows per `read_result` window |
 | `PERISCOPE_READ_MAX_BYTES` | `65536` | Maximum response size per window |
 | `PERISCOPE_READ_MAX_VALUE_CHARS` | `2000` | Longer values are truncated in windows (never in exports) |
-| `PERISCOPE_MAX_CONCURRENT_QUERIES` | `4` | Running queries per user and replica, and as many running exports besides; an application that signs in as itself counts as one user |
+| `PERISCOPE_MAX_CONCURRENT_QUERIES` | `4` | Running queries per user and replica, and as many running exports besides; a query counts from the moment it is checked, before it runs. An application that signs in as itself counts as one user: a host that runs many agents under its own identity shares these places among all of them, and the checks of Log Analytics queries that wait take turns by the same identity ([`loganalytics`](#loganalytics)). Raise the value for such a caller, and the container's memory limit with it: each running query whose result is a table (the SQL sources, Log Analytics) holds a thread that writes its Parquet part, with a heap of up to 512 MB ([deployment.md](deployment.md) has a measurement). A caller at the limit is told that the queries are those of its sign-in, which others may share |
 | `PERISCOPE_MAX_QUERY_DURATION` | `PT15M` | Default maximum query duration for sources |
 | `PERISCOPE_MAX_RESULT_BYTES` | `10737418240` | Default maximum stored result size for sources |
 | `PERISCOPE_AUDIT_LOG` | `stdout` (http), `stderr` (stdio) | `stdout`, `stderr` or a file path (JSON lines) |
@@ -45,6 +46,39 @@ All configuration comes from environment variables. For local use, `--env-file <
 | `PERISCOPE_EXTRA_CA_CERTS` | | PEM certificates trusted in addition to Node's bundled CAs, for every TLS connection: sources behind an internal CA (an on-premises API, a database with TLS) |
 | `AZURE_CLIENT_ID` | | Client ID of a user-assigned managed identity for `DefaultAzureCredential` |
 | `PERISCOPE_VERSION` | set by the image build | Version reported by `--version` and to MCP clients; the release pipeline sets it from the tag |
+
+## Limits of a call
+
+These are fixed, the same for every source and every caller; none is a setting. What people and agents write stays
+far below each of them. They are there because Periscope reads these texts on the thread that serves all requests.
+
+| What | At most | Beyond it |
+|---|---|---|
+| `query` of a source's or a group's tool | 100,000 characters | `query_rejected`: "The query is N characters long; a query may have at most 100000 characters". Refused before anything reads the text; the audit log notes its length (`queryChars`), not the text |
+| A glob (the `query` of a `blob` or `sftp` source) | 4,096 characters | `invalid_argument`: "The glob is N characters long; a glob may have at most 4096 characters" |
+| `filter` when describing | 4,096 characters | `invalid_argument`: "The filter is N characters long; a filter may have at most 4096 characters". Without `path` the answer still tells how to query the source and carries this error in place of the listing |
+| `columns` of `read_result` | 500 columns, 256 characters each | The call is refused by the tool's schema: "Input validation error: Invalid arguments for tool read_result: columns: Too big: expected array to have <=500 items" (or "columns.N: Too big: expected string to have <=256 characters") |
+| One request body | 1 MiB and 100 messages | Refused by the HTTP server and the MCP SDK |
+
+A path that a `rest` source's `ALLOW` names is a glob, too: with a longer one Periscope does not start
+(`config_invalid`).
+
+`docs/CONCEPT.md` (§7.1, "Known limits") says what texts at these limits still cost, and what that is for one
+request, which may hold many of them:
+
+- For a `postgres` source a query of 100,000 characters that is made for it takes the serving thread for one to
+  two and a half seconds, and one request body holds about ten of them. As many as the caller has places
+  (`PERISCOPE_MAX_CONCURRENT_QUERIES`) are read one after the other: measured with eight places, one body held the
+  thread for 19 s, with the default of four it is about half. `/healthz` is not answered meanwhile, so a caller who
+  repeats such bodies can make a liveness probe fail and the replica restart. Parsing in a thread of its own is
+  the way to close this and is not built yet. Until then: give the liveness probe a timeout and a number of
+  accepted failures that such a body does not reach, and keep the circle of those who may sign in small.
+- A describe takes no place of its caller, so one body may hold a hundred of them. A filter or a glob costs a
+  name at most 0.02 to 0.05 ms at 40 characters and 0.13 to 0.26 ms at 100, whatever its length, and whoever goes
+  through a listing gives way to other requests every 4 ms: 20 describes in one body over 5,000 names each, with
+  the costliest filter, took 15 to 17 s together while `/healthz` answered within 50 ms. That holds while few
+  listings wait: with many waiting at once, each handles one name per turn, and ten bodies of a hundred describes
+  over very long names held `/healthz` for up to 15 s ([CONCEPT.md](CONCEPT.md) §7.1).
 
 ## Exports
 
@@ -80,7 +114,7 @@ PERISCOPE_SOURCE_<i>_TYPE=…          # postgres | oracle | mssql | cosmos | bl
 PERISCOPE_SOURCE_<i>_<KEY>=…
 ```
 
-The name of a source is the name of its tool, so `get_result`, `read_result`, `export_result` and `cancel_query`, the tools for results, cannot be used.
+The name of a source is the name of its tool, so `get_result`, `read_result`, `export_result` and `cancel_query`, the tools for results, cannot be used, and neither can `get_configuration_options` and `validate_configuration`, the tools of the configuration page.
 
 Keys for every source:
 
@@ -122,6 +156,20 @@ PERISCOPE_SOURCE_2_ROLES=Periscope.Finance, Periscope.Audit   # callers with eit
   workspaces through `workspace()` unless `ALLOW_CROSS_RESOURCE=false`, a SQL source other databases of its server
   through three-part names unless the login may not. Give sources of different audiences credentials of their own
   where the source type has them.
+
+### Source groups
+
+A host that implements the extension `io.github.coreprocess/configuration` lets a person form groups of sources on
+a page Periscope brings along, keeps the result and sends it with every request. With such a configuration each
+group is one tool and no source is a tool of its own. [configuration-extension.md](configuration-extension.md)
+describes the configuration, the tools and the page.
+
+- A configuration selects among the sources a caller may use anyway. It is no access control against other
+  callers: whoever may call Periscope can send another configuration or none. `ROLES` is what limits a caller.
+- `PERISCOPE_CONFIGURATION=required` makes Periscope offer nothing to a request without a configuration. Set it
+  where the server is used only through a host that configures; a request that lost its configuration then does not
+  fall back to every source.
+- Nothing is stored in Periscope, and without a configuration (and without `required`) nothing changes.
 
 ### `postgres`
 
@@ -270,16 +318,160 @@ has (`0000-00-00`, a month or day `00`) fails the query and names the column; se
 |---|---|
 | `WORKSPACE_ID` | Log Analytics workspace (customer) ID |
 | `RESOURCE_ID` | Alternative: an Application Insights resource ID; queries are scoped to it and classic table names work |
+| `DISCOVER` | `true`: the source stands for every Log Analytics workspace Periscope's identity may read, instead of one. Excludes `WORKSPACE_ID` and `RESOURCE_ID`. Default `false` |
+| `DISCOVER_ENDPOINT` | Azure Resource Manager, through which the workspaces are listed. Default `https://management.azure.com` (other clouds). It gets a token for Azure Resource Manager, so it must be `https`; plain `http` is taken only for the machine itself (`localhost`, `127.0.0.1`, `[::1]`). Only with `DISCOVER=true` |
 | `DEFAULT_TIMESPAN` | Default `P1D` |
-| `ALLOW_CROSS_RESOURCE` | `false`: reject queries that name another workspace, resource or service: `workspace()`, `app()`, `resource()`, `adx()`, `arg()`, `cluster()`, `database()`. Default `true`, where the identity's role assignments alone decide what a query reaches |
+| `ALLOW_CROSS_RESOURCE` | `false`: reject queries that leave the workspace of the source. That is a query that names another workspace, resource or service (`workspace()`, `app()`, `resource()`, `adx()`, `arg()`, `cluster()`, `database()`), one that reads external data or a stored object that points elsewhere (`externaldata`, `external_table()`, `stored_query_result()`, `graph()`, entity groups, `macro-expand`), and one that calls a plugin of `evaluate` other than the 26 that only compute. Such a query is also rejected where the text only stands in a string or a comment (below). Default `true`, where the identity's role assignments alone decide what a query reaches |
 | `ENDPOINT` | Default `https://api.loganalytics.io` (other clouds) |
 
 Authentication is always Entra (`DefaultAzureCredential`) with the role *Log Analytics Reader*.
 
-Periscope's identity usually reads several workspaces, and a KQL query can name any of them. Set
-`ALLOW_CROSS_RESOURCE=false` on a source whose callers must not get from it to the others, in particular together
-with `ROLES`. The check reads the query text; it does not see into functions saved in the workspace, so a saved
-function that itself names another workspace still reaches it.
+A source needs exactly one of `WORKSPACE_ID`, `RESOURCE_ID` and `DISCOVER=true`.
+
+**A source that discovers its workspaces** (`DISCOVER=true`) is one source with many *members*:
+
+```bash
+PERISCOPE_SOURCE_0_NAME=logs
+PERISCOPE_SOURCE_0_TYPE=loganalytics
+PERISCOPE_SOURCE_0_DISCOVER=true
+```
+
+- Its tool takes one more argument, `member`. Without arguments it lists the members (`filter` narrows the list by
+  name); every other call names the member it is for, by its name or its id, and runs in that workspace.
+- The members are the workspaces Azure Resource Graph returns for Periscope's identity: one fixed query, sent with a
+  token for Azure Resource Manager to `DISCOVER_ENDPOINT` and nowhere else. There are no filters: the identity's
+  role assignments decide what is found, and source groups decide what of it is used. A workspace that is added
+  later is a member without a change to Periscope.
+- A member's id is the resource ID of the workspace in lower case. Its name is the name of the workspace; where two
+  workspaces have the same name, the resource group stands in front (`rg-example/logs`), and the subscription ID
+  where that is not enough either.
+- The list is read when it is needed and held for a minute; nothing is stored. A source lists at most 1000
+  workspaces and says when there are more (`truncated`). A workspace beyond the list is still a member: a call
+  names it by its id, and a source group that names it finds it. Periscope asks Resource Graph for such ids with a
+  second fixed query. Only an id of the usual form gets into that query: lower case, with a resource group named
+  in letters and digits of any script (umlauts, Chinese, …) and `-`, `_`, `.`, `(`, `)`, and a workspace named in
+  ASCII letters, digits and hyphens, as Azure names them. An id in another form (a quote, a blank, a control or
+  format character, upper case) names no member beyond the list.
+- The identity needs read access to the workspaces to find them
+  (`Microsoft.OperationalInsights/workspaces/read`) and the right to query them
+  (`Microsoft.OperationalInsights/workspaces/query/read` and `…/query/*/read`). *Log Analytics Reader* on the
+  workspaces, or on a scope above them, holds all of it. That a workspace is listed does not prove it can be
+  queried: the query's own error says so.
+- `ROLES` opens or closes the source as a whole. To give different consumers different workspaces of it, use source
+  groups (above).
+
+Periscope's identity usually reads several workspaces, and a KQL query can leave the workspace of its source: it
+names another one, it reads external data, or it calls a plugin that sends a request. Set
+`ALLOW_CROSS_RESOURCE=false` on a source whose callers must not get from it to anything else, in particular
+together with `ROLES`. A query that came through a source group is checked the same way.
+
+**Before you confine a source to a workspace, review the functions that are already saved in that workspace.** The
+check does not see into them: a saved function runs inside the service and may itself name another workspace, read
+external data or call a plugin, so every caller of the source reaches what it reaches. Only someone who may write
+to the workspace can save such a function, not an agent through Periscope. Keep write access to the workspace as
+narrow as the confinement is meant to be.
+
+The check has two layers that share nothing, and a query passes only where both agree:
+
+- Periscope parses the query with Microsoft's own KQL parser. What is no single valid query is rejected, and so is
+  every construct that leaves the workspace, and a call of any function under a name that is not written plainly
+  (`workspace` or `['workspace']`, nothing else). This layer reads names as KQL does: `Resource` is a column,
+  `resource` the function.
+- Without any grammar, it looks for every place in the text that reads like one of these constructs, and rejects
+  characters that cannot be seen (zero-width characters, unusual blanks and line ends), lines that start with `#`,
+  and calls through bracketed or braced names in any other form or with letters outside ASCII. This layer looks for
+  its words in any case of their letters.
+
+What is rejected, by name:
+
+| In the query | |
+|---|---|
+| `workspace()`, `app()`, `resource()`, `adx()`, `arg()`, `cluster()`, `database()` | Rejected. Through a source group, `workspace("…")` with one plain string literal that the group covers is accepted |
+| One of these seven names without a call: with an index behind it (`workspace["…"]`, `(workspace)["…"]`), and anywhere but behind a pipe (as the value of a `let`, as the body of a function, as an argument) | Rejected. Behind a pipe the name is a column and passes (`\| where isnotempty(app)`) |
+| `externaldata`, inline external tables, `contextual_data_table`, `external_table()`, `stored_query_result()`, `graph()`, `entity_group`, `macro-expand`, `execute_and_cache`, `materialized-view-combine`, the statements `alias` and `declare pattern` | Rejected |
+| A word that starts with two underscores (`__invoke(…)`) | Rejected |
+| `evaluate` with `active_users_count`, `activity_counts_metrics`, `activity_engagement`, `activity_metrics`, `autocluster`, `bag_unpack`, `basket`, `dcount_intersect`, `diffpatterns`, `diffpatterns_text`, `funnel_sequence`, `funnel_sequence_completion`, `geo_line_lookup`, `geo_polygon_lookup`, `ipv4_lookup`, `ipv6_lookup`, `narrow`, `new_activity_metrics`, `pivot`, `preview`, `rolling_percentile`, `rows_near`, `schema_merge`, `sequence_detect`, `session_count`, `sliding_window_counts` | Accepted, written right after `evaluate` |
+| `evaluate` with any other plugin (`http_request`, `execute_query`, `sql_request`, `python`, `ai_embeddings`, …, and every name Periscope does not know), or with a hint | Rejected |
+| A call of a function by the name of one of these other plugins, without `evaluate` (`invoke http_request(…)`, `print python(…)`) | Rejected |
+| `table("Name")`, `materialized_view("Name")` with one plain name in plain quotes (letters, digits, underscores), and at most the second argument they are documented with (`table("T", "all")`, `materialized_view("V", 10m)`) | Accepted |
+| `table()`, `materialized_view()` with anything else: a name that is computed or handed in (`table(strcat(…))`, `table(tableName)`), a string with a backslash or a prefix | Rejected |
+| Everything else: the other operators, the built-in functions that compute, tables and saved functions of the workspace | Accepted |
+
+`docs/CONCEPT.md` (§7.3, "The Log Analytics check") has the whole table with the reasons, and says which of these
+only one of the two layers sees.
+
+This is strict on purpose, and it turns down harmless queries, too. Of 1,428 valid queries of the Azure Sentinel
+community repository that read no external data, 17 were turned down (1.2 %). A query is rejected
+
+- when such text only stands in a string or a comment, as in `where Message has "workspace("`,
+  `has "externaldata("` or `// the Mail app (HxOutlook.exe)`; write the string without the parenthesis, or compare
+  with `has "workspace"`;
+- when it holds the word `evaluate` anywhere else than right before an accepted plugin (in a string, in a comment
+  such as `// evaluate the result`, as a column), and when it holds one of the words `entity_group`,
+  `macro-expand`, `contextual_data_table`, `execute_and_cache` or `materialized-view-combine` anywhere;
+- when a column is named like one of the seven functions, in any case of its letters (`Resource`, `Database`,
+  `Cluster`, `Workspace`, `App`), or like `graph`, and has a parenthesis behind it with nothing but signs between:
+  `where Resource == ("x")`, `summarize count() by Resource, (bin(TimeGenerated, 1h))`, `extend graph=(…)`. Leave
+  the parentheses out, put the column last, or rename it first (`| project-rename Res = Resource`);
+- when such a column is indexed (`app["name"]`, `resource[0]`), is the last thing a statement assigns
+  (`let t = T | extend r = Resource;`) or stands alone in braces; rename it first. A member of that name may be
+  indexed (`InitiatedBy.app["displayName"]`);
+- when a member is named like one of the seven and a parenthesis follows as above
+  (`where InitiatedBy.app == ("x")`). A member cannot be renamed: give its value a name first
+  (`| extend Actor = InitiatedBy.app`);
+- when a value is named exactly like one of the seven and is used outside a pipe (`let app = "x"; print app`);
+  behind a pipe it passes;
+- when `table()` gets a name that is handed in, as in `let logs = (tableName: string) { table(tableName) | … };`:
+  write the table itself, or one function for each table. This is a precaution beyond what Microsoft documents,
+  which describes the string as a name and nothing else;
+- when a workspace is named through a source group by a resource ID whose resource group reads like one of the
+  cases above: `…/resourcegroups/rg-app(1)/…` like a call of `app`, `rg-büro(1)` like a call by a word outside
+  ASCII (`rg-logs(1)` passes). Name the workspace by its workspace ID (the GUID) instead, which always works; the
+  answer says so;
+- when a function saved in the workspace is named like a rejected plugin (`r`, `python`, `identity`, …), or like one
+  of the seven in other letters (`Workspace(…)`): it cannot be called through such a source;
+- when a parenthesis follows a closing brace or bracket that may hold a name, also in a string: `"{name}("`,
+  `@"[abc](x)"`. What a regular expression usually holds passes: `{2,5}(`, `[a-z](`, `[^/](`;
+- when a column starts with two underscores.
+
+The words alone, as a column name or in a string, pass.
+
+What the check costs:
+
+- Every Log Analytics query is checked before it is sent, on every `loganalytics` source. A source with the default
+  `ALLOW_CROSS_RESOURCE=true` that is not used through a source group runs what the check would reject; it checks
+  to record what the query named, and a result of a query that left the workspace, or that could not be checked, is
+  recorded as one that nothing limited: no source group that covers only some workspaces answers for it.
+- Both layers run in a thread of their own, which starts with the first query that is checked: about 0.6 s once.
+  From then on the process uses 150 to 260 MB more memory (resident; the thread's heap is capped at 256 MB). A
+  query of ordinary size takes about 2 ms to check, one of several thousand characters up to 100 ms. The thread
+  that serves requests reads three things of a query, each in one pass over its text: how long it is, how deep it
+  is nested and, when the service answers that a result is too large, whether it holds a word with which a result
+  cannot be fetched in time windows (`summarize`, `top`, `join`, `toscalar`, `invoke`, `range`, `print`, …) or a
+  pipe inside parentheses, which is a query within the query (`in (Other | project Id)`). The words are looked for
+  in the whole text, strings and comments included: a query with such a word only in a string is not split, and a
+  result of it that is too large fails. That is the safe direction. What the text does not tell apart from a
+  table is split like one: a function stored in the workspace that is called by its name, a table named where a
+  list of values could stand (`in (OtherTable)`), and a `let` whose value is a query. Keep the result of such a
+  query below the service's cap (aggregate, or narrow the timespan), as its windows may give other rows.
+- A query of more than 100,000 characters is refused on every source ([Limits of a call](#limits-of-a-call)), so
+  also on a source that is not confined. The check rejects a query that nests parentheses, brackets or braces more
+  than 200 levels deep, and one that cannot be checked within a second: this last limit can turn down an honest
+  query of several ten thousand characters. On a source that is not confined, a query the check rejects for its
+  nesting or its time still runs.
+- A check counts as a running query of its caller (`PERISCOPE_MAX_CONCURRENT_QUERIES`), on every source type: the
+  caller's place is taken before the query is checked. The checks are done one after the other, and the ones that
+  wait take turns by caller, so a caller waits for one check of each other caller at most. At most 32 wait, of all
+  callers together; when one more arrives, the caller with the most waiting gets `limit_exceeded` for its newest
+  one. On a confined source and through a source group such a query does not run; a source that is not confined
+  runs it unchecked, like one that could not be checked.
+- **One identity is one caller.** An application that signs in as itself, such as a host that runs many agents, is
+  one caller to Periscope: all its agents share its `PERISCOPE_MAX_CONCURRENT_QUERIES` places and its turn among
+  the waiting checks, and one agent that fills them holds up the others of that host. Periscope tells no agents
+  apart behind one identity. Raise `PERISCOPE_MAX_CONCURRENT_QUERIES` where such a host is the caller: to about the
+  number of queries its agents run at the same time, and the container's memory limit with it (see that setting).
+  An agent that is turned away at the limit may have no query of its own running: the answer says that the queries
+  are those of the sign-in.
 
 ### `resourcegraph`
 
