@@ -21,8 +21,15 @@ export interface KimToken {
 
 const WORD = /[A-Za-z_][A-Za-z0-9_]*/y;
 const NUMBER = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/y;
-/** Any `scheme://` (any case) is a URL, so a spelling the origin check does not expect cannot slip through as words. */
-const URL_TOKEN = /[a-z][a-z0-9+.-]*:\/\/[^\s(),\]\[;"']+/iy;
+/**
+ * Any `scheme://` (any case) is a URL, so a spelling the origin check does not expect cannot slip through as words:
+ * a letter, then letters, digits, `+`, `.` and `-`, then `://` and what follows up to a blank, a bracket, a comma,
+ * a semicolon or a quote.
+ */
+const isSchemeStart = (code: number): boolean => (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+const isSchemePart = (code: number): boolean =>
+    isSchemeStart(code) || (code >= 48 && code <= 57) || code === 43 || code === 45 || code === 46;
+const URL_REST = /[^\s(),\]\[;"']+/y;
 const PUNCT = [
     '::',
     '==',
@@ -95,13 +102,36 @@ export const lexKim = (text: string): KimToken[] => {
         pattern.lastIndex = i;
         return pattern.exec(text)?.[0];
     };
+    // The characters a scheme may hold stand in runs (`a.b.c`, `x-y`), and a URL starts at a letter of a run only if
+    // `://` follows where the run ends. Where a run ends and how far its URL reaches is found once for the run, not
+    // again for every word in it: a path of many names would be read to its end from each of them.
+    let schemeRunEnd = 0;
+    let urlEnd: number | undefined;
+    let urlSought = false;
+    const urlAt = (): string | undefined => {
+        if (!isSchemeStart(text.charCodeAt(i))) return undefined;
+        if (i >= schemeRunEnd) {
+            schemeRunEnd = i;
+            while (schemeRunEnd < text.length && isSchemePart(text.charCodeAt(schemeRunEnd))) schemeRunEnd++;
+            urlSought = false;
+        }
+        if (!urlSought) {
+            urlSought = true;
+            urlEnd = undefined;
+            if (text.startsWith('://', schemeRunEnd)) {
+                URL_REST.lastIndex = schemeRunEnd + 3;
+                if (URL_REST.test(text)) urlEnd = URL_REST.lastIndex;
+            }
+        }
+        return urlEnd === undefined ? undefined : text.slice(i, urlEnd);
+    };
     while (i < text.length) {
         const ch = text[i] as string;
         if (/\s/.test(ch)) {
             i++;
             continue;
         }
-        const url = match(URL_TOKEN);
+        const url = urlAt();
         if (url) {
             tokens.push({ type: 'url', value: url, start: i, end: i + url.length, depth });
             i += url.length;
@@ -225,7 +255,10 @@ export const analyzeKimQuery = (
         if (token.type !== 'word' || token.depth !== 0) return;
         const word = token.value.toLowerCase();
         if (!CLAUSE_WORDS.has(word)) return;
-        clauses.set(word, [...(clauses.get(word) ?? []), index]);
+        // added to the list in place: a copy of the list for every clause word would read it again and again
+        const indexes = clauses.get(word);
+        if (indexes) indexes.push(index);
+        else clauses.set(word, [index]);
     });
     tokens.forEach((token, index) => {
         if (token.type === 'string' && tokens[index - 2]?.value === 'Reference' && token.value.includes(':')) {

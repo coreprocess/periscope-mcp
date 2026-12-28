@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { KimSourceConfig } from '../../config/sources.ts';
 import { PeriscopeError } from '../../core/errors.ts';
 import { compileFilter } from '../../core/glob.ts';
+import { filterInTurns } from '../../core/turns.ts';
 import type {
     DocumentStream,
     ExecutionContext,
@@ -274,7 +275,7 @@ export class KimAdapter implements SourceAdapter {
             const all = await this.#collections(null, signal);
             const { listed, truncated } = upTo(
                 DESCRIBE_LIMIT,
-                all.filter((c) => matches(c.name ?? c.id))
+                await filterInTurns(all, (c) => matches(c.name ?? c.id), signal)
             );
             return { level: 'collections', stage: this.config.stage, collections: listed, truncated };
         }
@@ -300,13 +301,17 @@ export class KimAdapter implements SourceAdapter {
         if (!typeSpec) {
             const { listed, truncated } = upTo(
                 DESCRIBE_LIMIT,
-                (await this.#collections(collection.id, signal)).filter((c) => matches(c.name ?? c.id))
+                await filterInTurns(
+                    await this.#collections(collection.id, signal),
+                    (c) => matches(c.name ?? c.id),
+                    signal
+                )
             );
             return {
                 level: 'collection',
                 collection: { ...collection, url: collectionUrl },
                 collections: listed,
-                types: types.filter((t) => matches(t.type ?? '')),
+                types: await filterInTurns(types, (t) => matches(t.type ?? ''), signal),
                 // the census ends at a full window without saying whether there are more types
                 truncated: truncated || types.length >= WINDOW_MAX,
             };
@@ -315,19 +320,22 @@ export class KimAdapter implements SourceAdapter {
         if (!type?.typeUrl)
             throw new PeriscopeError('not_found', `Type '${typeSpec}' not found in '${collectionSpec}'`);
         const definition = await this.#client.typeDefinition<TypeDefinition>(type.typeUrl);
+        const matching = await filterInTurns(
+            definition.content?.value?.args?.properties ?? [],
+            (p) => matches(p.id),
+            signal
+        );
         const properties = await Promise.all(
-            (definition.content?.value?.args?.properties ?? [])
-                .filter((p) => matches(p.id))
-                .map(async (p) => ({
-                    id: p.id,
-                    title: p.title ?? null,
-                    type: p.value?.type ? await this.#typeTitle(p.value.type) : null,
-                    args: p.value?.args ?? {},
-                    ...(p.isRequired ? { required: true } : {}),
-                    ...(p.isTitle ? { titleField: true } : {}),
-                    ...(p.isSensitive ? { sensitive: p.isSensitive } : {}),
-                    ...(p.isSecret ? { secret: p.isSecret } : {}),
-                }))
+            matching.map(async (p) => ({
+                id: p.id,
+                title: p.title ?? null,
+                type: p.value?.type ? await this.#typeTitle(p.value.type) : null,
+                args: p.value?.args ?? {},
+                ...(p.isRequired ? { required: true } : {}),
+                ...(p.isTitle ? { titleField: true } : {}),
+                ...(p.isSensitive ? { sensitive: p.isSensitive } : {}),
+                ...(p.isSecret ? { secret: p.isSecret } : {}),
+            }))
         );
         return {
             level: 'type',

@@ -24,8 +24,10 @@ const isWord = (token: KimToken | undefined, word: string): boolean =>
     token?.type === 'word' && token.value.toLowerCase() === word;
 
 const firstClause = (analysis: KimQueryAnalysis, words: string[]): number | undefined => {
-    const indexes = words.flatMap((word) => analysis.clauses.get(word) ?? []);
-    return indexes.length > 0 ? Math.min(...indexes) : undefined;
+    // Each list holds its indexes in the order of the text, so its first entry is its smallest; a list of every
+    // entry would be more than a call takes as arguments once a clause word stands a hundred thousand times.
+    const firsts = words.flatMap((word) => analysis.clauses.get(word)?.slice(0, 1) ?? []);
+    return firsts.length > 0 ? Math.min(...firsts) : undefined;
 };
 
 /** Parses `order by` keys; only plain paths (`$.a.b`) and `$::position` can be anchored. */

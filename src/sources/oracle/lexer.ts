@@ -174,7 +174,7 @@ export interface CheckedStatement {
     /** The SQL to send: the input with one trailing `;` or `/` removed. */
     sql: string;
     /**
-     * Names the statement refers to, as dotted chains (`OASIS.VERTRAG` is `['OASIS', 'VERTRAG']`), used to match
+     * Names the statement refers to, as dotted chains (`SALES.ORDERS` is `['SALES', 'ORDERS']`), used to match
      * blocked routines and views; unquoted parts upper-cased. A column alias after `AS` names nothing and is left out.
      */
     references: string[][];
@@ -194,9 +194,20 @@ export interface CheckOptions {
     allowDbLinks: boolean;
 }
 
+/**
+ * A statement without the line that SQL*Plus ends it with: a `/` on a line of its own at the very end. The blanks
+ * before the slash are read once, from the end; a search for such a line from every line break on would read them
+ * again and again.
+ */
+const withoutSlashLine = (sql: string): string => {
+    if (!sql.endsWith('/')) return sql;
+    const before = sql.slice(0, -1);
+    const kept = before.trimEnd();
+    return before.slice(kept.length).includes('\n') ? kept : sql;
+};
+
 export const checkReadOnlyStatement = (input: string, options: CheckOptions): CheckedStatement => {
-    let sql = input.trim();
-    if (sql.endsWith('/') && /\n\s*\/$/.test(sql)) sql = sql.replace(/\n\s*\/$/, '').trimEnd();
+    let sql = withoutSlashLine(input.trim());
     const tokens = lex(sql);
     if (tokens.at(-1)?.value === ';') {
         tokens.pop();

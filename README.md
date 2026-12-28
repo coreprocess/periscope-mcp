@@ -33,6 +33,8 @@ The full design is in [docs/CONCEPT.md](docs/CONCEPT.md).
 | `export_result` | Writes the whole result as files, exactly as stored and with a manifest, or named original files of the source: to a Lighttable artifact by its upload link (`link`), or locally to a directory (`directory`). Long exports go on in the background |
 | `cancel_query` | Stops a running query, or the running exports of a result |
 
+A host that implements the MCP extension `io.github.coreprocess/configuration` can show Periscope's configuration page, on which a person forms **groups of sources**, and send the result with every request. Each group is then one tool (`<group>(source: "<source>", query: …)`) and no source is a tool of its own. Groups select among the sources a caller may use; they are no access control. See [docs/configuration-extension.md](docs/configuration-extension.md).
+
 A typical session:
 
 ```text
@@ -106,7 +108,7 @@ The full reference is in [docs/configuration.md](docs/configuration.md).
 |---|---|
 | Cosmos DB | Only read/query operations implemented; HTTP guard on the SDK lets only `GET`/`HEAD` and query `POST`s through |
 | Blob Storage | Only list/read operations implemented; pipeline guard lets only `GET`/`HEAD` through; contents read pinned to ETag/version/snapshot |
-| Log Analytics | Query API only (it has no write operations); control commands rejected |
+| Log Analytics | Query API only (it has no write operations); control commands rejected. A source that discovers its workspaces lists them with fixed Resource Graph queries; its Resource Manager token is sent to that one endpoint only. With `ALLOW_CROSS_RESOURCE=false` or through a source group, queries that leave their workspace are rejected (another workspace, resource or cluster, external data, plugins that send requests): parsed with Microsoft's KQL parser and checked against the plain text, both in a thread of its own. Functions already saved in a workspace are not seen: review them before confining a source |
 | Resource Graph | Query API only (it has no write operations); its Resource Manager token is sent to that one endpoint only |
 | PostgreSQL | `READ ONLY` transaction, always rolled back; syntax-tree guard with the Postgres parser (single `SELECT`, no locking, no data-modifying CTEs); side-effect function denylist; inventory that parses view definitions and switches to strict mode when `dblink`-style functions are reachable. System relations are open by a reviewed list: those with credentials (user mappings, password hashes, settings) are closed, whatever the role may read |
 | Oracle | `SET TRANSACTION READ ONLY`, always rolled back; strict lexer (single `SELECT`, no PL/SQL, no DML/DDL keywords, no `FOR UPDATE`, no `NEXTVAL`); system package allowlist; routine inventory against autonomous transactions and dynamic SQL |
@@ -124,9 +126,20 @@ pnpm lint          # Biome
 pnpm typecheck     # TypeScript
 pnpm test          # unit tests
 pnpm test:integration   # needs Docker: Postgres, Oracle, SQL Server, Cosmos emulator, Azurite, Redis; KIM and REST run against mocks
-pnpm build
+pnpm test:browser  # the configuration page in Chromium and Firefox; once: pnpm exec playwright install chromium firefox
+pnpm build         # the server (dist/), the configuration page (page/dist/index.html) and the third-party notices
 ```
+
+`pnpm dev` builds the configuration page and starts the server from its sources; `pnpm build:page` builds the page alone.
 
 ## License
 
 MIT
+
+Third-party software: `pnpm build` writes `dist/THIRD-PARTY-NOTICES.txt` (`scripts/notices.ts`), and the image holds
+it as `/app/dist/THIRD-PARTY-NOTICES.txt`. It names every package the server runs with (`pnpm licenses list --prod`)
+and every package built into the configuration page (Vite's list of what it bundled), each with its licence texts.
+The build fails when a package has no licence text. Texts that a package's authors publish only in their repository
+are kept in `third-party/`; `third-party/SOURCES.md` says where each comes from. Microsoft's KQL parser
+(`@kusto/language-service-next`) ships no licence file and contains Bridge.NET: both are under the Apache License 2.0,
+and both texts are in the notices.

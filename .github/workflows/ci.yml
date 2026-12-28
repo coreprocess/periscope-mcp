@@ -23,6 +23,9 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
+      # The configuration page in a browser, loaded the way a host loads an MCP App.
+      - run: pnpm exec playwright install --with-deps chromium firefox
+      - run: pnpm test:browser
 
   integration:
     runs-on: ubuntu-latest

@@ -67,6 +67,8 @@ export class ResultService {
     readonly #options: ResultServiceOptions;
     readonly #jobs = new Map<string, Job>();
     readonly #runs = new Set<Promise<void>>();
+    /** How many queries of each caller are being checked before they start. */
+    readonly #checking = new Map<string, number>();
     #closing = false;
 
     constructor(options: ResultServiceOptions) {
@@ -77,12 +79,17 @@ export class ResultService {
         return this.#options.store;
     }
 
-    async start(adapter: SourceAdapter, prepared: PreparedQuery, caller: Caller): Promise<string> {
+    /**
+     * Refuses a query of a caller who has as many going as one caller may: the queries that run or wait to, and the
+     * ones that are being checked. Counted from the jobs themselves: a query stops counting the moment it has
+     * ended, not some time after. The caller is a sign-in, and several agents may share one: the text says so, since
+     * such a caller sees none of the queries that fill the limit.
+     */
+    #refuseBeyondLimit(caller: Caller): void {
         if (this.#closing) {
             throw new PeriscopeError('internal', 'Periscope is shutting down; run the query again');
         }
-        // counted from the jobs themselves: a query stops counting the moment it has ended, not some time after
-        let active = 0;
+        let active = this.#checking.get(caller.oid) ?? 0;
         for (const job of this.#jobs.values()) {
             const { status } = job.manifest;
             if (job.state.creator.oid === caller.oid && (status === 'running' || status === 'queued')) active++;
@@ -90,9 +97,32 @@ export class ResultService {
         if (active >= this.#options.maxConcurrentQueriesPerUser) {
             throw new PeriscopeError(
                 'limit_exceeded',
-                `Too many concurrent queries (${active}); wait for one to finish or cancel it`
+                `Too many concurrent queries (${active}) for this sign-in: every query that runs, waits or is being checked ` +
+                    'under it counts, also one that somebody else who shares the sign-in started. Run the query again in a ' +
+                    'moment, or cancel one of your own'
             );
         }
+    }
+
+    /**
+     * Checks a query and starts it. The caller's place among their concurrent queries is taken before the check:
+     * checking costs time the caller decides (a KQL query is parsed), so one caller has only so many checks going
+     * as they may have queries.
+     */
+    async checkAndStart(adapter: SourceAdapter, caller: Caller, check: () => Promise<PreparedQuery>): Promise<string> {
+        this.#refuseBeyondLimit(caller);
+        this.#checking.set(caller.oid, (this.#checking.get(caller.oid) ?? 0) + 1);
+        const prepared = await check().finally(() => {
+            const left = (this.#checking.get(caller.oid) ?? 1) - 1;
+            if (left > 0) this.#checking.set(caller.oid, left);
+            else this.#checking.delete(caller.oid);
+        });
+        // the place of the check is given back and taken by the job without an await in between
+        return this.start(adapter, prepared, caller);
+    }
+
+    async start(adapter: SourceAdapter, prepared: PreparedQuery, caller: Caller): Promise<string> {
+        this.#refuseBeyondLimit(caller);
         const resultId = newResultId();
         const now = new Date();
         const config = adapter.config;
@@ -100,6 +130,10 @@ export class ResultService {
             version: 1,
             resultId,
             source: config.name,
+            scope: {
+                ...(prepared.member !== undefined ? { member: prepared.member } : {}),
+                named: prepared.named ?? [],
+            },
             status: 'queued',
             format: 'ndjson',
             rowCount: null,

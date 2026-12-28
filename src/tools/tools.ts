@@ -1,50 +1,35 @@
-import { type AuthInfo, type CallToolResult, McpServer } from '@modelcontextprotocol/server';
+import { type AuthInfo, McpServer, type Server } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { claimsOf } from '../auth/entra.ts';
-import { RESULT_TOOLS, type SourceConfig } from '../config/sources.ts';
-import { unlessAborted } from '../core/abort.ts';
-import { type ErrorCode, PeriscopeError, toPeriscopeError } from '../core/errors.ts';
+import { RESULT_TOOLS } from '../config/sources.ts';
+import type { RequestedConfiguration } from '../configuration/extension.ts';
+import { coversResult, type ResolvedGroup, resolveGroups } from '../configuration/groups.ts';
+import { parseConfiguration } from '../configuration/value.ts';
+import { PeriscopeError } from '../core/errors.ts';
 import { toJson } from '../core/values.ts';
 import { VERSION } from '../core/version.ts';
 import type { ExportState } from '../exports/state.ts';
 import { readFileWindow } from '../results/file-window.ts';
 import { decodeFileReference } from '../results/files.ts';
 import { type Caller, MAX_WAIT_MS, type ResultSnapshot } from '../results/service.ts';
-import type { FileProvider, FileReference, SourceAdapter } from '../sources/adapter.ts';
+import type { FileProvider, FileReference } from '../sources/adapter.ts';
 import { DESCRIBE_TIMEOUT_MS } from '../sources/common.ts';
+import { configurationCapabilities, createRefusingServer, registerConfigurationTools } from './configuration.ts';
 import { LOCAL_CALLER, mayUse, type ToolContext } from './context.ts';
-import {
-    describeExport,
-    describeExports,
-    exportDescription,
-    exportInputSchema,
-    exportTargetOf,
-    exportTargets,
-} from './export.ts';
+import { describeExport, describeExports, exportDescription, exportInputSchema, exportTargetOf } from './export.ts';
+import { registerGroupTool } from './groups.ts';
+import { audit, failure, json, READ_ONLY } from './respond.ts';
+import { canExport, registerSourceTool } from './sources.ts';
 
 const SCHEMA_INLINE_COLUMNS = 200;
-const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
 
-const json = (value: unknown): CallToolResult => ({ content: [{ type: 'text', text: toJson(value) }] });
-
-/** An error as a caller sees it; what it hides of a foreign one goes to the log. */
-const reported = (context: ToolContext, error: unknown): { code: ErrorCode; message: string } => {
-    const e = toPeriscopeError(error);
-    if (e.cause !== undefined) context.loggers.log.warn({ err: e }, 'tool failed');
-    return { code: e.code, message: e.message };
-};
-
-const failure = (context: ToolContext, error: unknown): CallToolResult => ({
-    isError: true,
-    content: [{ type: 'text', text: toJson({ error: reported(context, error) }) }],
-});
-
-/** Clients fill in arguments they do not use with empty values, which count as left out. */
-const isGiven = (value: unknown): boolean =>
-    value !== undefined &&
-    value !== null &&
-    value !== '' &&
-    (typeof value !== 'object' || Object.keys(value).length > 0);
+/**
+ * How many columns a call of `read_result` names at most, and how long one of them is: every row of the window is
+ * projected to each of them on the thread that serves requests, and a path into a document is read anew for every
+ * row. No source has identifiers that long, and a window that names so many columns does not fit its bytes.
+ */
+export const MAX_READ_COLUMNS = 500;
+export const MAX_READ_COLUMN_CHARS = 256;
 
 /** Who a request comes from; the server of that request is built for them. */
 export const callerOf = (context: ToolContext, authInfo: AuthInfo | undefined): Caller => {
@@ -56,14 +41,22 @@ export const callerOf = (context: ToolContext, authInfo: AuthInfo | undefined): 
 
 /**
  * A result, for a caller who may use its source. To anyone else it does not exist: results are shared among those
- * who could have run the query (concept §7.3).
+ * who could have run the query (concept §7.3). With a configuration, the result has to be one that a group of the
+ * request covers as well; `groups` is undefined for a request without a configuration.
  */
-const sourceOfResult = async (context: ToolContext, caller: Caller, resultId: string): Promise<ResultSnapshot> => {
+const resultFor = async (
+    context: ToolContext,
+    caller: Caller,
+    groups: ResolvedGroup[] | undefined,
+    resultId: string
+): Promise<ResultSnapshot> => {
     const snapshot = await context.service.snapshot(resultId);
     const source = context.registry.configs().find((config) => config.name === snapshot.manifest.source);
-    if (!source || !mayUse(caller, source)) {
-        throw new PeriscopeError('not_found', `Unknown or deleted result '${resultId}'`);
-    }
+    const unknown = new PeriscopeError('not_found', `Unknown or deleted result '${resultId}'`);
+    if (!source || !mayUse(caller, source)) throw unknown;
+    if (!groups) return snapshot;
+    const limit = AbortSignal.timeout(DESCRIBE_TIMEOUT_MS);
+    if (!(await coversResult(context.registry, groups, snapshot.manifest, limit))) throw unknown;
     return snapshot;
 };
 
@@ -120,98 +113,12 @@ const describeResult = (context: ToolContext, { manifest, state }: ResultSnapsho
     };
 };
 
-const audit = (context: ToolContext, caller: Caller, tool: string, details: Record<string, unknown>): void => {
-    context.loggers.audit.info({ tool, user: caller.oid, userName: caller.name, ...details }, 'tool');
-};
-
-/** How to query a source, as its tool tells it without a path. */
-const sourceGuide = (source: SourceConfig, adapter: SourceAdapter) => ({
-    ...adapter.info(),
-    limits: {
-        maxQueryDuration: `${source.maxQueryDurationMs / 1000}s`,
-        maxResultBytes: source.maxResultBytes,
-    },
-});
-
-const describeSource = async (
+const registerExport = (
+    server: McpServer,
     context: ToolContext,
     caller: Caller,
-    source: SourceConfig,
-    path: string | undefined,
-    filter: string | undefined
-): Promise<CallToolResult> => {
-    // no result job bounds this call, so it has a limit of its own, from getting the source ready to its answer
-    const limit = new AbortController();
-    const timer = setTimeout(() => {
-        const seconds = DESCRIBE_TIMEOUT_MS / 1000;
-        limit.abort(new PeriscopeError('timeout', `Source '${source.name}' did not answer within ${seconds}s`));
-    }, DESCRIBE_TIMEOUT_MS);
-    try {
-        const adapter = await unlessAborted(context.registry.get(source.name), limit.signal);
-        audit(context, caller, 'describe', { source: source.name, path });
-        const describing = unlessAborted(adapter.describe(path, filter, limit.signal), limit.signal);
-        if (path) return json(await describing);
-        // how to query the source does not depend on what it lists: a listing that fails takes only its own part away
-        const described = await describing.catch((error: unknown) => ({ error: reported(context, error) }));
-        return json({ source: sourceGuide(source, adapter), ...described });
-    } catch (error) {
-        return failure(context, error);
-    } finally {
-        clearTimeout(timer);
-    }
-};
-
-const startQuery = async (
-    context: ToolContext,
-    caller: Caller,
-    source: SourceConfig,
-    query: string,
-    params: unknown,
-    options: Record<string, unknown>
-): Promise<CallToolResult> => {
-    try {
-        const adapter = await context.registry.get(source.name);
-        // guards reject with their own errors; anything else (e.g. a connection timeout) is the source's
-        const prepared = await adapter.validate(query, params, options).catch((error: unknown) => {
-            throw toPeriscopeError(error, 'source_error');
-        });
-        const resultId = await context.service.start(adapter, prepared, caller);
-        audit(context, caller, 'query', { source: source.name, resultId, query });
-        return json({
-            resultId,
-            status: 'queued',
-            next:
-                'Call get_result (optionally with wait) for status, schema and size; read_result for rows' +
-                (canExport(context) ? '; export_result to work on a large result with your own tools.' : '.'),
-        });
-    } catch (error) {
-        audit(context, caller, 'query', { source: source.name, query, rejected: toPeriscopeError(error).message });
-        return failure(context, error);
-    }
-};
-
-const canExport = ({ config }: ToolContext): boolean => {
-    const targets = exportTargets(config);
-    return targets.link || targets.directory;
-};
-
-/** What an agent reads before it uses a source's tool; fixed for a configuration, so that tool lists stay the same. */
-const sourceToolDescription = (context: ToolContext, source: SourceConfig): string => {
-    const info = context.registry.peek(source.name)?.info();
-    return [
-        source.description,
-        `A ${source.type} source${info ? `, queried in: ${info.queryLanguage}` : ''}.`,
-        'Without query, describes the source: without path how to query it (dialect hints, options, bind parameters, limits) and its ' +
-            'top level, with path one level below (schemas/tables/columns, databases/containers with sampled schemas, blob prefixes, ' +
-            'Log Analytics tables, Resource Graph tables and types, Redis key prefixes).',
-        'With query, starts a read-only query and returns a resultId immediately; invalid or non-read-only queries are rejected ' +
-            'right away with a reason. Then call get_result / read_result.',
-    ]
-        .filter((part) => part !== undefined)
-        .join(' ');
-};
-
-const registerExport = (server: McpServer, context: ToolContext, caller: Caller): void => {
+    groups: ResolvedGroup[] | undefined
+): void => {
     server.registerTool(
         RESULT_TOOLS.export,
         {
@@ -223,7 +130,7 @@ const registerExport = (server: McpServer, context: ToolContext, caller: Caller)
         },
         async ({ resultId, link, directory, files }) => {
             try {
-                const snapshot = await sourceOfResult(context, caller, resultId);
+                const snapshot = await resultFor(context, caller, groups, resultId);
                 const target = exportTargetOf(context.config, { link, directory });
                 const exportId = await context.exports.start({
                     manifest: snapshot.manifest,
@@ -247,67 +154,14 @@ const registerExport = (server: McpServer, context: ToolContext, caller: Caller)
     );
 };
 
-/**
- * The MCP server for one caller: a tool for each source the caller may use, named as the source, and the tools for
- * results. A source the caller may not use is no tool, so it does not exist for them (concept §7.3).
- */
-export const createMcpServer = (context: ToolContext, caller: Caller): McpServer => {
+/** The tools for results. With a configuration they answer only for results a group of the request covers. */
+const registerResultTools = (
+    server: McpServer,
+    context: ToolContext,
+    caller: Caller,
+    groups: ResolvedGroup[] | undefined
+): void => {
     const exportable = canExport(context);
-    const server = new McpServer(
-        { name: 'periscope-mcp', version: VERSION },
-        {
-            instructions:
-                'Read-only access to data sources. Each source is a tool of its own, named as the source. Call it without arguments to ' +
-                'learn how to query the source and to see its top level, with path to drill down, and with query to start a query, ' +
-                'which returns a resultId; get_result reports status, schema and size of the result. ' +
-                (exportable
-                    ? 'Read a small result with read_result, which pages through it in context. Export a large one with export_result ' +
-                      'and evaluate the files with your own tools (DuckDB, jq) instead of paging them into context.'
-                    : 'read_result pages through it in context; let the query filter and aggregate what would be too large to read.'),
-        }
-    );
-
-    for (const source of context.registry.configs().filter((config) => mayUse(caller, config))) {
-        server.registerTool(
-            source.name,
-            {
-                title: `${source.name} (${source.type})`,
-                description: sourceToolDescription(context, source),
-                inputSchema: z.object({
-                    query: z
-                        .string()
-                        .optional()
-                        .describe(
-                            'SQL, Cosmos SQL, KQL, a blob glob or a Redis command, as the source takes it. Leave out to describe the source'
-                        ),
-                    params: z
-                        .unknown()
-                        .optional()
-                        .describe('Bind parameters of the query (format depends on the source)'),
-                    options: z
-                        .record(z.string(), z.unknown())
-                        .optional()
-                        .describe('Options of the query, as the description without path lists them'),
-                    path: z
-                        .string()
-                        .optional()
-                        .describe('Level to describe, e.g. "public.orders", "main/claims", "invoices/2026/"'),
-                    filter: z.string().optional().describe('Name pattern for describing, * and ? wildcards'),
-                }),
-                annotations: { ...READ_ONLY, idempotentHint: false },
-            },
-            async ({ query, params, options, path, filter }) => {
-                const [others, message] = query
-                    ? [[path, filter], 'Give either query or path and filter, not both']
-                    : [[params, options], 'params and options belong to a query; give the query, too'];
-                if (others.some(isGiven)) {
-                    return failure(context, new PeriscopeError('invalid_argument', message));
-                }
-                if (!query) return describeSource(context, caller, source, path, filter);
-                return startQuery(context, caller, source, query, params, options ?? {});
-            }
-        );
-    }
 
     server.registerTool(
         RESULT_TOOLS.get,
@@ -333,7 +187,7 @@ export const createMcpServer = (context: ToolContext, caller: Caller): McpServer
         },
         async ({ resultId, wait }) => {
             try {
-                await sourceOfResult(context, caller, resultId);
+                await resultFor(context, caller, groups, resultId);
                 const until = Date.now() + (wait ?? 0) * 1000;
                 const snapshot = await context.service.snapshot(resultId, until - Date.now());
                 // exports start only when the query has ended, so there is never a wait for both
@@ -358,7 +212,13 @@ export const createMcpServer = (context: ToolContext, caller: Caller): McpServer
                 resultId: z.string(),
                 offset: z.number().int().min(0).optional(),
                 limit: z.number().int().min(1).optional(),
-                columns: z.array(z.string()).optional().describe('Columns or JSON paths (documents) to return'),
+                columns: z
+                    .array(z.string().max(MAX_READ_COLUMN_CHARS))
+                    .max(MAX_READ_COLUMNS)
+                    .optional()
+                    .describe(
+                        `Columns or JSON paths (documents) to return: at most ${MAX_READ_COLUMNS}, of at most ${MAX_READ_COLUMN_CHARS} characters each`
+                    ),
                 file: z
                     .string()
                     .optional()
@@ -370,7 +230,7 @@ export const createMcpServer = (context: ToolContext, caller: Caller): McpServer
         },
         async ({ resultId, offset, limit, columns, file, lineOffset, lineLimit }) => {
             try {
-                const snapshot = await sourceOfResult(context, caller, resultId);
+                const snapshot = await resultFor(context, caller, groups, resultId);
                 if (!file) {
                     const window = await context.service.readRows(resultId, offset ?? 0, limit ?? 100, columns);
                     audit(context, caller, RESULT_TOOLS.read, {
@@ -408,7 +268,7 @@ export const createMcpServer = (context: ToolContext, caller: Caller): McpServer
         }
     );
 
-    if (exportable) registerExport(server, context, caller);
+    if (exportable) registerExport(server, context, caller, groups);
 
     server.registerTool(
         RESULT_TOOLS.cancel,
@@ -422,7 +282,7 @@ export const createMcpServer = (context: ToolContext, caller: Caller): McpServer
         },
         async ({ resultId }) => {
             try {
-                await sourceOfResult(context, caller, resultId);
+                await resultFor(context, caller, groups, resultId);
                 const snapshot = await context.service.cancel(resultId);
                 const exports = await context.exports.cancel(resultId);
                 audit(context, caller, RESULT_TOOLS.cancel, { resultId, status: snapshot.manifest.status });
@@ -432,6 +292,71 @@ export const createMcpServer = (context: ToolContext, caller: Caller): McpServer
             }
         }
     );
+};
 
+const SERVER_INFO = { name: 'periscope-mcp', version: VERSION };
+
+const instructions = (context: ToolContext, grouped: boolean): string =>
+    'Read-only access to data sources. ' +
+    (grouped
+        ? 'Each tool is a group of sources. Call it without arguments to list its sources, with source to learn how to query ' +
+          'that source and to see its top level, with source and path to drill down, and with source and query to start a query, '
+        : 'Each source is a tool of its own, named as the source. Call it without arguments to ' +
+          'learn how to query the source and to see its top level, with path to drill down, and with query to start a query, ') +
+    'which returns a resultId; get_result reports status, schema and size of the result. ' +
+    (canExport(context)
+        ? 'Read a small result with read_result, which pages through it in context. Export a large one with export_result ' +
+          'and evaluate the files with your own tools (DuckDB, jq) instead of paging them into context.'
+        : 'read_result pages through it in context; let the query filter and aggregate what would be too large to read.');
+
+/**
+ * The MCP server for one caller and one request. What it offers depends on the configuration the request carries
+ * and on nothing a client declared or sent before (`docs/configuration-extension.md`):
+ *
+ * - without one, a tool for each source the caller may use, named as the source, and the tools for results; or
+ *   nothing at all, if the server requires a configuration;
+ * - with one, a tool for each of its source groups, and the tools for results;
+ * - for a host that is configuring, the two tools of the extension and the page;
+ * - with one that cannot be read, nothing.
+ *
+ * A source the caller may not use is no tool and in no group, so it does not exist for them (concept §7.3).
+ */
+export const createMcpServer = (
+    context: ToolContext,
+    caller: Caller,
+    requested: RequestedConfiguration
+): McpServer | Server => {
+    const capabilities = configurationCapabilities(context);
+    const usable = context.registry.configs().filter((config) => mayUse(caller, config));
+
+    if (requested.kind === 'invalid' || requested.kind === 'batch') {
+        const reason = requested.kind === 'invalid' ? requested.reason : 'A batch must not carry a configuration';
+        return createRefusingServer(SERVER_INFO, capabilities, 'invalid', reason);
+    }
+    if (requested.kind === 'configuring') {
+        const server = new McpServer(SERVER_INFO, { capabilities });
+        registerConfigurationTools(server, context, caller, usable);
+        return server;
+    }
+    if (requested.kind === 'none') {
+        if (context.config.configuration === 'required') {
+            const reason = 'This server offers its sources only to a request that carries a configuration';
+            return createRefusingServer(SERVER_INFO, capabilities, 'required', reason);
+        }
+        const server = new McpServer(SERVER_INFO, { capabilities, instructions: instructions(context, false) });
+        for (const source of usable) registerSourceTool(server, context, caller, source);
+        registerResultTools(server, context, caller, undefined);
+        return server;
+    }
+
+    const parsed = parseConfiguration(requested.value);
+    if (!parsed.ok) {
+        const reason = `The configuration cannot be read: ${parsed.problems.join('; ')}`;
+        return createRefusingServer(SERVER_INFO, capabilities, 'invalid', reason);
+    }
+    const groups = resolveGroups(parsed.configuration, context.registry, usable);
+    const server = new McpServer(SERVER_INFO, { capabilities, instructions: instructions(context, true) });
+    for (const group of groups) registerGroupTool(server, context, caller, group);
+    registerResultTools(server, context, caller, groups);
     return server;
 };

@@ -22,7 +22,7 @@ import { createResultHarness, type ResultHarness, testCaller } from '../helpers/
 const PDF = Buffer.from(Array.from({ length: 10_000 }, (_, i) => i % 251));
 const STREAM = Buffer.from(Array.from({ length: 5_000 }, (_, i) => (i * 7) % 256));
 const PAGES = 3;
-const PDF_NAME = 'Schadenbericht Übersicht € 2026.pdf';
+const PDF_NAME = 'Jahresbericht Übersicht € 2026.pdf';
 
 /** A file reference as the rest source writes it: the URL base64url-encoded. */
 const linkOf = (url: string, name: string) => ({ container: Buffer.from(url).toString('base64url'), name });

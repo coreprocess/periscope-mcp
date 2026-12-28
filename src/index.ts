@@ -121,7 +121,7 @@ const main = async (): Promise<void> => {
         http = server;
         log.info({ port, publicUrl: config.publicUrl }, 'listening');
     } else {
-        const mcp = createMcpServer(context, callerOf(context, undefined));
+        const mcp = createMcpServer(context, callerOf(context, undefined), { kind: 'none' });
         await mcp.connect(new StdioServerTransport());
         process.stdin.on('close', () => void shutdown('stdin closed'));
     }

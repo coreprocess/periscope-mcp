@@ -50,10 +50,23 @@ export interface ResultError {
     partial: boolean;
 }
 
+/**
+ * Where the query of a result ran and what it named besides, so that a later read can be checked against the
+ * configuration of its own request (concept §7.3).
+ */
+export interface ResultScope {
+    /** The id of the member the query ran in, for a source that discovers its members. */
+    member?: string;
+    /** What the query named besides its own source or member, or `unrestricted` when that cannot be told. */
+    named: string[] | 'unrestricted';
+}
+
 export interface Manifest {
     version: 1;
     resultId: string;
     source: string;
+    /** A result that was stored before results had a scope has none. */
+    scope?: ResultScope;
     status: ResultStatus;
     format: ResultFormat;
     compression?: 'gzip';

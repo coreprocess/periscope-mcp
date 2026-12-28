@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type { RedisSourceConfig } from '../../config/sources.ts';
 import { PeriscopeError } from '../../core/errors.ts';
 import { compileFilter } from '../../core/glob.ts';
+import { inTurn } from '../../core/turns.ts';
 import type {
     DocumentStream,
     ExecutionContext,
@@ -467,6 +468,7 @@ export class RedisAdapter implements SourceAdapter {
                 for (const key of reply[1] ?? []) {
                     scanned++;
                     const [name = '', ...below] = key.slice(prefix.length).split(':');
+                    await inTurn(signal);
                     if (!matches(name)) continue;
                     if (below.length === 0) {
                         keys.push(key);

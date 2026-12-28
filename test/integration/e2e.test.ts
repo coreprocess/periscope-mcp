@@ -308,6 +308,39 @@ describe('end to end (http + entra auth, stdio)', () => {
         await client.close();
     });
 
+    it('refuses a query that is longer than a query may be without reading it, and notes its length only', async () => {
+        const client = await connect(await mint());
+        const call = (query: string) => client.callTool({ name: 'shop', arguments: { query } });
+        // the longest query is read, here by Postgres' own parser
+        const longest = `SELECT 1${' '.repeat(99_992)}`;
+        assert.equal(longest.length, 100_000);
+        assert.ok(text(await call(longest)).resultId);
+        // one character more, and 400,000 characters of comments: Postgres' scanner reads the rest of such a text
+        // again from every comment, on the thread that serves requests, which held the server for many seconds
+        const tooLong = [`${longest} `, `SELECT 1 ${'/**/'.repeat(100_000)}`];
+        const started = performance.now();
+        for (const query of tooLong) {
+            const refused = await call(query);
+            assert.equal(refused.isError, true);
+            assert.deepEqual(text(refused).error, {
+                code: 'query_rejected',
+                message: `The query is ${query.length} characters long; a query may have at most 100000 characters`,
+            });
+        }
+        const took = performance.now() - started;
+        assert.ok(took < 1000, `the two refusals took ${took.toFixed(0)} ms`);
+        const noted = (await readFile(join(dir, 'audit.log'), 'utf8'))
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line) as { queryChars?: number; query?: string; rejected?: string })
+            .filter((event) => event.queryChars !== undefined);
+        assert.deepEqual(
+            noted.map(({ queryChars, query, rejected }) => [queryChars, query, rejected?.slice(0, 13)]),
+            tooLong.map((query) => [query.length, undefined, 'The query is '])
+        );
+        await client.close();
+    });
+
     it('shows a source with roles only to callers who hold one of them, and its results too', async () => {
         const reader = await connect(await mint());
         const finance = await connect(await mint({ oid: 'user-2', roles: ['Periscope.Reader', 'Periscope.Finance'] }));

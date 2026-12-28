@@ -13,21 +13,26 @@
         "periscope-mcp": "dist/index.js"
     },
     "scripts": {
-        "build": "tsc -p tsconfig.build.json",
-        "typecheck": "tsc -p tsconfig.json --noEmit",
+        "build": "tsc -p tsconfig.build.json && pnpm build:page && pnpm build:notices",
+        "build:notices": "pnpm licenses list --prod --json | node scripts/notices.ts",
+        "build:page": "vite build -c page/vite.config.ts",
+        "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p page/tsconfig.json --noEmit",
         "lint": "biome check .",
         "format": "biome check --write .",
         "start": "node dist/index.js",
-        "dev": "node src/index.ts",
+        "dev": "pnpm build:page && node src/index.ts",
         "test": "node --test --test-reporter=spec \"test/unit/**/*.test.ts\"",
         "test:integration": "node --test --test-reporter=spec --test-concurrency=1 \"test/integration/**/*.test.ts\"",
-        "test:all": "pnpm test && pnpm test:integration"
+        "test:browser": "pnpm build:page && node --test --test-reporter=spec \"test/browser/**/*.test.ts\"",
+        "test:all": "pnpm test && pnpm test:integration && pnpm test:browser",
+        "fuzz:loganalytics": "node test/fuzz/loganalytics-guard.ts"
     },
     "dependencies": {
         "@azure/core-rest-pipeline": "1.25.1",
         "@azure/cosmos": "4.10.2",
         "@azure/identity": "4.14.1",
         "@azure/storage-blob": "12.34.0",
+        "@kusto/language-service-next": "12.4.1",
         "@modelcontextprotocol/express": "2.0.2",
         "@modelcontextprotocol/node": "2.1.2",
         "@modelcontextprotocol/server": "2.4.0",
@@ -50,16 +55,26 @@
     },
     "devDependencies": {
         "@biomejs/biome": "2.6.9",
+        "@fluentui/react-components": "9.75.3",
         "@modelcontextprotocol/client": "2.4.0",
+        "@modelcontextprotocol/ext-apps": "2.2.0",
         "@types/express": "5.0.6",
         "@types/mssql": "12.3.0",
         "@types/node": "^24.19.2",
         "@types/oracledb": "26.0.1",
         "@types/pg": "8.23.1",
         "@types/pg-cursor": "2.7.2",
+        "@types/react": "19.3.4",
+        "@types/react-dom": "19.3.0",
         "@types/ssh2": "1.15.6",
+        "@vitejs/plugin-react": "6.3.1",
+        "playwright": "1.61.1",
+        "react": "19.3.1",
+        "react-dom": "19.3.1",
         "testcontainers": "12.2.2",
-        "typescript": "7.0.2"
+        "typescript": "7.0.2",
+        "vite": "8.4.4",
+        "vite-plugin-singlefile": "2.3.4"
     },
     "pnpm": {
         "ignoredBuiltDependencies": [

@@ -13,6 +13,7 @@ import { z } from 'zod';
 import type { CosmosSourceConfig } from '../../config/sources.ts';
 import { PeriscopeError, summaryOf } from '../../core/errors.ts';
 import { compileFilter } from '../../core/glob.ts';
+import { filterInTurns } from '../../core/turns.ts';
 import { SchemaInferrer } from '../../results/infer.ts';
 import type {
     DocumentStream,
@@ -265,7 +266,7 @@ export class CosmosAdapter implements SourceAdapter {
             return {
                 level: 'databases',
                 defaultDatabase: this.config.database ?? null,
-                databases: resources.filter((d) => matches(d.id)).map((d) => ({ id: d.id })),
+                databases: (await filterInTurns(resources, (d) => matches(d.id), signal)).map((d) => ({ id: d.id })),
             };
         }
         const database = client.database(parts[0] as string);
@@ -274,13 +275,11 @@ export class CosmosAdapter implements SourceAdapter {
             return {
                 level: 'containers',
                 database: parts[0],
-                containers: resources
-                    .filter((c) => matches(c.id))
-                    .map((c) => ({
-                        id: c.id,
-                        partitionKey: c.partitionKey?.paths ?? [],
-                        defaultTtl: c.defaultTtl ?? null,
-                    })),
+                containers: (await filterInTurns(resources, (c) => matches(c.id), signal)).map((c) => ({
+                    id: c.id,
+                    partitionKey: c.partitionKey?.paths ?? [],
+                    defaultTtl: c.defaultTtl ?? null,
+                })),
             };
         }
         const container = database.container(parts[1] as string);
@@ -291,7 +290,11 @@ export class CosmosAdapter implements SourceAdapter {
             .fetchNext();
         const inferrer = new SchemaInferrer();
         for (const document of sample.resources) inferrer.observe(document);
-        const schema = inferrer.columns().filter((c) => matches(c.name) && !c.name.startsWith('_'));
+        const schema = await filterInTurns(
+            inferrer.columns(),
+            (c) => matches(c.name) && !c.name.startsWith('_'),
+            signal
+        );
         const raw = resource as unknown as Record<string, unknown>;
         return {
             level: 'container',

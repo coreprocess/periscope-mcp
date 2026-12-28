@@ -135,7 +135,8 @@ describe('exports', () => {
         const registry = new SourceRegistry([config], loggers.log, () => source);
         const server = createMcpServer(
             { config: loadConfig(env), service, exports, registry, signer, loggers },
-            LOCAL_CALLER
+            LOCAL_CALLER,
+            { kind: 'none' }
         );
         const [here, there] = InMemoryTransport.createLinkedPair();
         const client = new Client({ name: 'test', version: '1.0.0' });
@@ -638,7 +639,10 @@ describe('exports', () => {
             });
         const [first, second] = await Promise.allSettled([start(), start()]);
         assert.equal(first.status, 'fulfilled');
-        assert.match(second.status === 'rejected' ? String(second.reason) : '', /Too many concurrent exports/);
+        assert.match(
+            second.status === 'rejected' ? String(second.reason) : '',
+            /Too many concurrent exports \(1\) for this sign-in: .* somebody else who shares the sign-in started\. Export again in a moment, or cancel one of your own$/
+        );
         await exports.shutdown();
         const [state] = await secondInstance().exports.list(resultId);
         assert.equal(state?.status, 'failed');

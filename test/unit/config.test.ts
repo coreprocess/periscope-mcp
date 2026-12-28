@@ -118,6 +118,83 @@ describe('source configuration', () => {
         assert.doesNotThrow(named('results'));
     });
 
+    it('takes no source that is named like a tool for configuring', () => {
+        const named = (name: string) => () =>
+            parseSources(
+                {
+                    PERISCOPE_SOURCE_N: '1',
+                    PERISCOPE_SOURCE_0_NAME: name,
+                    PERISCOPE_SOURCE_0_TYPE: 'redis',
+                    PERISCOPE_SOURCE_0_HOST: 'h',
+                },
+                defaults
+            );
+        for (const name of ['get_configuration_options', 'validate_configuration']) {
+            assert.throws(named(name), /name of a tool for configuring/, name);
+        }
+        assert.doesNotThrow(named('configuration'));
+    });
+
+    it('lets a log analytics source discover its workspaces instead of naming one', () => {
+        const logs = (keys: Record<string, string>) => {
+            const env: Record<string, string> = { PERISCOPE_SOURCE_N: '1' };
+            for (const [key, value] of Object.entries({ NAME: 'logs', TYPE: 'loganalytics', ...keys })) {
+                env[`PERISCOPE_SOURCE_0_${key}`] = value;
+            }
+            const [source] = parseSources(env, defaults);
+            assert.ok(source?.type === 'loganalytics');
+            return source;
+        };
+        // a source that names its workspace stays what it was
+        assert.equal(logs({ WORKSPACE_ID: 'ws' }).discovery, undefined);
+        assert.equal(logs({ WORKSPACE_ID: 'ws', DISCOVER: 'false' }).discovery, undefined);
+        const discovering = logs({ DISCOVER: 'true' });
+        assert.deepEqual(discovering.discovery, { endpoint: 'https://management.azure.com' });
+        assert.deepEqual(
+            [discovering.workspaceId, discovering.resourceId, discovering.allowCrossResource],
+            [undefined, undefined, true]
+        );
+        assert.deepEqual(logs({ DISCOVER: 'true', DISCOVER_ENDPOINT: 'https://management.example.com/' }).discovery, {
+            endpoint: 'https://management.example.com',
+        });
+        assert.equal(logs({ DISCOVER: 'true', ALLOW_CROSS_RESOURCE: 'false' }).allowCrossResource, false);
+        expectConfigError(
+            () => logs({ DISCOVER: 'true', WORKSPACE_ID: 'ws' }),
+            /excludes WORKSPACE_ID and RESOURCE_ID/
+        );
+        expectConfigError(() => logs({ DISCOVER: 'true', RESOURCE_ID: '/subscriptions/s' }), /PERISCOPE_SOURCE_0/);
+        expectConfigError(() => logs({ DISCOVER: 'false' }), /WORKSPACE_ID or RESOURCE_ID, or DISCOVER=true/);
+        expectConfigError(() => logs({ DISCOVER: 'maybe' }), /PERISCOPE_SOURCE_0_DISCOVER/);
+        expectConfigError(
+            () => logs({ WORKSPACE_ID: 'ws', DISCOVER_ENDPOINT: 'https://management.example.com' }),
+            /DISCOVER_ENDPOINT needs DISCOVER=true/
+        );
+        expectConfigError(
+            () => logs({ DISCOVER: 'true', DISCOVER_ENDPOINT: 'management' }),
+            /PERISCOPE_SOURCE_0_DISCOVER_ENDPOINT/
+        );
+        // its token never travels unencrypted, except to the machine itself
+        for (const endpoint of [
+            'http://management.example.com',
+            'http://10.0.0.4:8080',
+            'ftp://management.example.com',
+            // no other scheme than http reaches the machine itself either
+            'ftp://localhost',
+            'ws://127.0.0.1:8080',
+            'gopher://[::1]',
+            'file:///management',
+            'data:text/plain,management',
+        ]) {
+            expectConfigError(
+                () => logs({ DISCOVER: 'true', DISCOVER_ENDPOINT: endpoint }),
+                /DISCOVER_ENDPOINT gets a token for Azure Resource Manager and must be https/
+            );
+        }
+        for (const endpoint of ['http://localhost:8080', 'http://127.0.0.1:8080', 'http://[::1]:8080']) {
+            assert.deepEqual(logs({ DISCOVER: 'true', DISCOVER_ENDPOINT: endpoint }).discovery, { endpoint });
+        }
+    });
+
     it('parses kim sources and normalizes origins', () => {
         const [kim] = parseSources(
             {
@@ -552,6 +629,23 @@ describe('global configuration', () => {
         assert.equal(config.results.retentionMs, 24 * 3_600_000);
         assert.equal(config.results.partBytes, 16 * 1024 * 1024);
         assert.equal(config.auditLog, 'stderr');
+    });
+
+    it('takes requests without a configuration unless told to require one, which only http can', () => {
+        const http = {
+            PERISCOPE_TRANSPORT: 'http',
+            PERISCOPE_AUTH: 'none',
+            PERISCOPE_HOST: '127.0.0.1',
+            PERISCOPE_RESULTS_STORE: 'filesystem',
+        };
+        assert.equal(loadConfig({}).configuration, 'optional');
+        assert.equal(loadConfig(http).configuration, 'optional');
+        assert.equal(loadConfig({ ...http, PERISCOPE_CONFIGURATION: 'optional' }).configuration, 'optional');
+        assert.equal(loadConfig({ ...http, PERISCOPE_CONFIGURATION: 'required' }).configuration, 'required');
+        assert.equal(loadConfig({ PERISCOPE_CONFIGURATION: 'optional' }).configuration, 'optional');
+        // over stdio no request carries a configuration: a server that requires one would offer nothing, ever
+        expectConfigError(() => loadConfig({ PERISCOPE_CONFIGURATION: 'required' }), /PERISCOPE_CONFIGURATION/);
+        expectConfigError(() => loadConfig({ ...http, PERISCOPE_CONFIGURATION: 'always' }), /PERISCOPE_CONFIGURATION/);
     });
 
     it('requires Entra settings, a public URL and a signing key for http', () => {

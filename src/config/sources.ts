@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CONFIGURATION_TOOLS } from '../configuration/names.ts';
 import { parseIsoDuration } from '../core/duration.ts';
 import { type AllowRule, compileRules } from '../sources/rest/guard.ts';
 import type { SshEndpoint } from '../sources/ssh/connection.ts';
@@ -57,13 +58,22 @@ export const RESULT_TOOLS = {
     export: 'export_result',
     cancel: 'cancel_query',
 } as const;
+
 const RESULT_TOOL_NAMES: string[] = Object.values(RESULT_TOOLS);
+const CONFIGURATION_TOOL_NAMES: string[] = Object.values(CONFIGURATION_TOOLS);
+
+/** Names no source and no source group can have: they are tools already. */
+export const RESERVED_TOOL_NAMES: readonly string[] = [...RESULT_TOOL_NAMES, ...CONFIGURATION_TOOL_NAMES];
+
+/** What a source and a source group are named like: both become the name of a tool. */
+export const TOOL_NAME_PATTERN = /^[a-z0-9_-]{1,64}$/;
 
 const common = {
     NAME: z
         .string()
-        .regex(/^[a-z0-9_-]{1,64}$/, 'must match [a-z0-9_-]{1,64}')
-        .refine((name) => !RESULT_TOOL_NAMES.includes(name), 'is the name of a tool for results'),
+        .regex(TOOL_NAME_PATTERN, 'must match [a-z0-9_-]{1,64}')
+        .refine((name) => !RESULT_TOOL_NAMES.includes(name), 'is the name of a tool for results')
+        .refine((name) => !CONFIGURATION_TOOL_NAMES.includes(name), 'is the name of a tool for configuring'),
     DESCRIPTION: z.string().optional(),
     ROLES: roles.optional(),
     MAX_QUERY_DURATION: duration.optional(),
@@ -139,6 +149,8 @@ const schemas = {
         TYPE: z.literal('loganalytics'),
         WORKSPACE_ID: z.string().optional(),
         RESOURCE_ID: z.string().startsWith('/').optional(),
+        DISCOVER: bool.optional(),
+        DISCOVER_ENDPOINT: z.string().url().optional(),
         AUTH: auth.optional(),
         DEFAULT_TIMESPAN: z.string().optional(),
         ALLOW_CROSS_RESOURCE: bool.optional(),
@@ -324,6 +336,11 @@ export interface LogAnalyticsSourceConfig extends CommonSourceConfig {
     type: 'loganalytics';
     workspaceId: string | undefined;
     resourceId: string | undefined;
+    /**
+     * Set on a source that stands for every workspace the server's identity may read: the Azure Resource Manager
+     * origin whose Resource Graph lists them.
+     */
+    discovery: { endpoint: string } | undefined;
     defaultTimespan: string;
     /** Whether a query may name other workspaces and resources (`workspace()`, `app()`, …). */
     allowCrossResource: boolean;
@@ -531,6 +548,16 @@ const mysqlTunnel = (raw: Raw<'mysql'>): SshEndpoint | undefined => {
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 /**
+ * Whether a token may be sent to an origin: over https, or over http to the machine itself. Every other scheme is
+ * refused, on the machine itself as well.
+ */
+const takesTokens = (origin: string): boolean => {
+    if (!URL.canParse(origin)) return false;
+    const url = new URL(origin);
+    return url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname));
+};
+
+/**
  * `AUTH=azure` of a rest source: the token's scope and the origins that get the token. That is the origin of
  * `BASE_URL` and whatever `AUTH_ORIGINS` adds; a token never travels unencrypted, except to the machine itself.
  */
@@ -560,10 +587,7 @@ const restAzureAuth = (
         if (!origins.includes(origin)) origins.push(origin);
     }
     for (const origin of origins) {
-        const url = new URL(origin);
-        if (url.protocol !== 'https:' && !LOOPBACK_HOSTS.has(url.hostname)) {
-            throw new Error(`AUTH=azure sends a token to ${origin}, which must be https`);
-        }
+        if (!takesTokens(origin)) throw new Error(`AUTH=azure sends a token to ${origin}, which must be https`);
     }
     return { scope: raw.AUTH_SCOPE, origins };
 };
@@ -667,7 +691,19 @@ export const buildSourceConfig = (
         }
         case 'loganalytics': {
             const r = raw as Raw<'loganalytics'>;
-            if (!r.WORKSPACE_ID === !r.RESOURCE_ID) throw new Error('needs exactly one of WORKSPACE_ID or RESOURCE_ID');
+            const discover = r.DISCOVER ?? false;
+            if (discover && (r.WORKSPACE_ID || r.RESOURCE_ID)) {
+                throw new Error('DISCOVER=true stands for every workspace; it excludes WORKSPACE_ID and RESOURCE_ID');
+            }
+            if (!discover && !r.WORKSPACE_ID === !r.RESOURCE_ID) {
+                throw new Error('needs exactly one of WORKSPACE_ID or RESOURCE_ID, or DISCOVER=true');
+            }
+            if (!discover && r.DISCOVER_ENDPOINT) throw new Error('DISCOVER_ENDPOINT needs DISCOVER=true');
+            const discoverEndpoint = new URL(r.DISCOVER_ENDPOINT ?? 'https://management.azure.com').origin;
+            if (!takesTokens(discoverEndpoint)) {
+                // the token for Resource Manager could write wherever the identity holds a write role
+                throw new Error(`DISCOVER_ENDPOINT gets a token for Azure Resource Manager and must be https`);
+            }
             const timespan = r.DEFAULT_TIMESPAN ?? 'P1D';
             parseIsoDuration(timespan);
             return {
@@ -675,6 +711,7 @@ export const buildSourceConfig = (
                 type: 'loganalytics',
                 workspaceId: r.WORKSPACE_ID,
                 resourceId: r.RESOURCE_ID,
+                discovery: discover ? { endpoint: discoverEndpoint } : undefined,
                 allowCrossResource: r.ALLOW_CROSS_RESOURCE ?? true,
                 defaultTimespan: timespan,
                 endpoint: (r.ENDPOINT ?? 'https://api.loganalytics.io').replace(/\/+$/, ''),
