@@ -57,7 +57,7 @@ duckdb -c "SELECT status, count(*) FROM read_json('part-*.ndjson.gz') GROUP BY 1
 
 ## Run locally (stdio)
 
-Requires Node.js 24 and pnpm.
+Requires Node.js 26 and pnpm.
 
 ```bash
 pnpm install

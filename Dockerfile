@@ -1,9 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
-FROM node:24.22.3-bookworm-slim AS base
+FROM node:26.15.1-trixie-slim AS base
 WORKDIR /app
-RUN corepack enable
 COPY package.json pnpm-lock.yaml ./
+# Node.js ships no Corepack any more: npm installs pnpm in the version that packageManager names (package.json).
+RUN npm install --global "$(node -p "require('./package.json').packageManager")"
 COPY patches ./patches
 
 # Production dependencies only, installed from scratch.
@@ -25,7 +26,7 @@ RUN pnpm build
 
 # Oracle Instant Client Basic Light for PERISCOPE_ORACLE_DRIVER=thick (Native Network Encryption), pinned by
 # checksum. Only the OCI libraries stay: no JDBC, C++ or tools.
-FROM debian:bookworm-slim AS oracle
+FROM debian:trixie-slim AS oracle
 ARG TARGETARCH
 ARG INSTANT_CLIENT_RELEASE=2390000
 ARG INSTANT_CLIENT_VERSION=23.9.0.25.07
@@ -44,7 +45,7 @@ RUN set -eu; \
     cd /opt/oracle/instantclient; \
     rm -f ./*.jar libocci.so* libocijdbc*.so libtfojdbc*.so adrci genezi uidrvci BASIC_LITE_README
 
-FROM node:24.22.3-bookworm-slim
+FROM node:26.15.1-trixie-slim
 ARG PERISCOPE_VERSION=dev
 LABEL org.opencontainers.image.source="https://github.com/coreprocess/periscope-mcp" \
       org.opencontainers.image.description="Read-only MCP server for Postgres, Oracle, SQL Server, Cosmos DB, Blob Storage, Log Analytics, Redis and KIM" \
@@ -55,7 +56,9 @@ ENV NODE_ENV=production \
     PERISCOPE_TRANSPORT=http \
     PERISCOPE_PORT=8080
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends libaio1 && rm -rf /var/lib/apt/lists/*
+# The Instant Client asks for libaio.so.1; Debian 13 ships the library as libaio.so.1t64 only, hence the link beside it.
+RUN apt-get update && apt-get install -y --no-install-recommends libaio1t64 && rm -rf /var/lib/apt/lists/* \
+    && for lib in /usr/lib/*-linux-gnu/libaio.so.1t64; do ln -s libaio.so.1t64 "${lib%t64}"; done
 COPY --from=oracle /opt/oracle/instantclient /opt/oracle/instantclient
 RUN echo /opt/oracle/instantclient > /etc/ld.so.conf.d/oracle-instantclient.conf && ldconfig
 COPY --from=deps --chown=node:node /app/package.json ./

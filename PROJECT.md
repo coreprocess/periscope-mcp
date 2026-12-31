@@ -97,7 +97,7 @@ The configuration (environment variables), the tool interface and the result for
 
 ## Repository layout
 
-Single TypeScript package (Node.js 24, pnpm). Source in `src/`, tests in `test/unit` (no Docker) and `test/integration` (Docker), the Terraform module in `terraform/`, documentation in `docs/`.
+Single TypeScript package (Node.js 26, pnpm). Source in `src/`, tests in `test/unit` (no Docker) and `test/integration` (Docker), the Terraform module in `terraform/`, documentation in `docs/`.
 
 Coding standards for AI agents live in [`AGENTS.md`](./AGENTS.md); reusable agent workflows are skills under [`.agents/skills/`](./.agents/skills/).
 
