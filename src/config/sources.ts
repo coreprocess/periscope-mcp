@@ -163,6 +163,8 @@ const schemas = {
         MANAGEMENT_GROUPS: list.optional(),
         AUTH: auth.optional(),
         ENDPOINT: z.string().url().optional(),
+        // a query that is set but empty would leave the source without redaction, unnoticed
+        SECRETS_QUERY: z.string().trim().min(1, 'must be a query').optional(),
     }),
     redis: z.object({
         ...common,
@@ -354,6 +356,8 @@ export interface ResourceGraphSourceConfig extends CommonSourceConfig {
     managementGroups: string[];
     /** Azure Resource Manager origin. */
     endpoint: string;
+    /** A query whose result holds the secrets of the source: every string in it is taken out of what queries return. */
+    secretsQuery: string | undefined;
 }
 
 export interface RedisSourceConfig extends CommonSourceConfig {
@@ -730,6 +734,7 @@ export const buildSourceConfig = (
                 subscriptions,
                 managementGroups,
                 endpoint: new URL(r.ENDPOINT ?? 'https://management.azure.com').origin,
+                secretsQuery: r.SECRETS_QUERY,
             };
         }
         case 'redis': {

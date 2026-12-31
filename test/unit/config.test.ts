@@ -291,6 +291,40 @@ describe('source configuration', () => {
         expectConfigError(() => logs({ ALLOW_CROSS_RESOURCE: 'never' }), /PERISCOPE_SOURCE_0_ALLOW_CROSS_RESOURCE/);
     });
 
+    it('parses the secrets query of a resource graph source and takes none that is empty', () => {
+        const env = {
+            PERISCOPE_SOURCE_N: '2',
+            PERISCOPE_SOURCE_0_NAME: 'azure',
+            PERISCOPE_SOURCE_0_TYPE: 'resourcegraph',
+            PERISCOPE_SOURCE_0_SECRETS_QUERY:
+                " resources | mv-expand header = properties.requestHeaders | where header.name =~ 'X-Origin-Secret' | project secret = header.value\n",
+            PERISCOPE_SOURCE_1_NAME: 'open',
+            PERISCOPE_SOURCE_1_TYPE: 'resourcegraph',
+        };
+        const [azure, open] = parseSources(env, defaults);
+        assert.equal(
+            azure?.type === 'resourcegraph' && azure.secretsQuery,
+            "resources | mv-expand header = properties.requestHeaders | where header.name =~ 'X-Origin-Secret' | project secret = header.value"
+        );
+        assert.equal(open?.type === 'resourcegraph' && open.secretsQuery, undefined);
+        // set but empty, it would leave the source without redaction
+        for (const empty of ['', '  ']) {
+            expectConfigError(
+                () => parseSources({ ...env, PERISCOPE_SOURCE_0_SECRETS_QUERY: empty }, defaults),
+                /PERISCOPE_SOURCE_0_SECRETS_QUERY/
+            );
+        }
+        // no other type takes one
+        expectConfigError(
+            () =>
+                parseSources(
+                    { ...env, PERISCOPE_SOURCE_1_TYPE: 'loganalytics', PERISCOPE_SOURCE_1_SECRETS_QUERY: 'x' },
+                    defaults
+                ),
+            /PERISCOPE_SOURCE_1_SECRETS_QUERY/
+        );
+    });
+
     it('parses sftp sources and starts none whose server it could not tell from another', () => {
         const fingerprint = 'SHA256:Zm9yLWV4YW1wbGUtb25seS1ub3QtYS1yZWFsLWtleQo';
         const sftp = (keys: Record<string, string>) => {

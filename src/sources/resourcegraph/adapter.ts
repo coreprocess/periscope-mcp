@@ -15,6 +15,7 @@ import type {
 } from '../adapter.ts';
 import { DESCRIBE_TIMEOUT_MS, parseOptions, remaining } from '../common.ts';
 import { createSourceHttp, type SourceHttp } from '../http.ts';
+import { MIN_SECRET_CHARS, REDACTED, type Redactor, Secrets } from './redaction.ts';
 
 /**
  * Azure Resource Graph through its query REST API. The API has no write operations; Periscope
@@ -198,6 +199,49 @@ export class ResourceGraphAdapter implements SourceAdapter {
         } while (skipToken);
     }
 
+    /**
+     * What takes the secrets of the source out of a result. They are read for every query, because they change, and
+     * no query gets a row before they were read: whatever keeps them from being read fails the query.
+     */
+    async #redactor(secretsQuery: string, { signal, deadline, log }: ExecutionContext): Promise<Redactor> {
+        try {
+            const secrets = new Secrets();
+            for await (const rows of this.#rows(secretsQuery, signal, deadline)) secrets.add(rows);
+            // the pages end without an error when the query is cancelled: a part of the secrets must not pass for all
+            signal.throwIfAborted();
+            if (secrets.ignored > 0) {
+                log.warn(
+                    { ignored: secrets.ignored, minChars: MIN_SECRET_CHARS },
+                    'secrets query returned values that are too short to be secrets'
+                );
+            }
+            return secrets.redactor();
+        } catch (error) {
+            // cancelled or out of time, which ends the request with a TimeoutError: the query ends as any other does
+            if (signal.aborted || (error instanceof Error && error.name === 'TimeoutError')) throw error;
+            // the secrets are not known here, and what the failure says may quote one: only its kind is logged
+            log.warn({ kind: error instanceof PeriscopeError ? error.code : 'other' }, 'secrets query failed');
+            throw new PeriscopeError(
+                'source_error',
+                `The secrets of source '${this.config.name}' could not be read, so the query was not run; try again later`
+            );
+        }
+    }
+
+    /** The rows of a query without the secrets of the source. */
+    async *#redactedRows(query: string, secretsQuery: string, context: ExecutionContext): AsyncGenerator<unknown[]> {
+        const redactor = await this.#redactor(secretsQuery, context);
+        try {
+            for await (const rows of this.#rows(query, context.signal, context.deadline)) {
+                yield rows.map(redactor.value);
+            }
+        } catch (error) {
+            if (!(error instanceof PeriscopeError)) throw error;
+            // what Resource Graph says about a query may quote a value
+            throw new PeriscopeError(error.code, redactor.text(error.message), error.details);
+        }
+    }
+
     info(): SourceInfo {
         const scope =
             this.config.subscriptions.length > 0
@@ -216,6 +260,11 @@ export class ResourceGraphAdapter implements SourceAdapter {
                 "Filter by type first: securityresources | where type == 'microsoft.security/locations/alerts'.",
                 `Results are paged automatically. A take or limit above ${PAGE_ROWS} rows cannot be paged and fails; leave it out instead.`,
                 'There is no time range option: filter on the table’s own timestamps (e.g. properties.changeAttributes.timestamp in resourcechanges).',
+                ...(this.config.secretsQuery === undefined
+                    ? []
+                    : [
+                          `Some values of this source are secrets and are not handed out: wherever one occurs, also inside a longer text, the result has ${REDACTED} instead. That marker is not data.`,
+                      ]),
             ],
             options: {},
             params: 'not used',
@@ -237,12 +286,17 @@ export class ResourceGraphAdapter implements SourceAdapter {
     }
 
     async execute(prepared: PreparedQuery, context: ExecutionContext): Promise<ResultStream> {
+        const { secretsQuery } = this.config;
         return {
             format: 'ndjson',
-            batches: this.#rows(prepared.query, context.signal, context.deadline),
+            batches:
+                secretsQuery === undefined
+                    ? this.#rows(prepared.query, context.signal, context.deadline)
+                    : this.#redactedRows(prepared.query, secretsQuery, context),
         } satisfies DocumentStream;
     }
 
+    /** Lists table names from a fixed list and resource types with their counts: nothing a secret could be in. */
     async describe(
         path: string | undefined,
         filter: string | undefined,

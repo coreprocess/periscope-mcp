@@ -480,8 +480,42 @@ What the check costs:
 | `SUBSCRIPTIONS` | Comma-separated subscription IDs every query covers |
 | `MANAGEMENT_GROUPS` | Alternative: comma-separated management group IDs |
 | `ENDPOINT` | Default `https://management.azure.com` (other clouds); only its origin is used |
+| `SECRETS_QUERY` | A Resource Graph query whose result holds the secrets of this source: they are taken out of every result (see below). Without it nothing is taken out |
 
 Without `SUBSCRIPTIONS` or `MANAGEMENT_GROUPS`, queries cover every subscription the identity may read. Within its scope, Resource Graph returns only the resources the identity has read access to: an identity with a narrow role gets correspondingly few rows. Authentication is always Entra (`DefaultAzureCredential`) with a Resource Manager token. Assign read roles only: *Reader* on the subscriptions or management groups in scope, and *Security Reader* to see Defender for Cloud (`securityresources`). Periscope sends the token to the Resource Graph query endpoint only.
+
+**Secrets.** Azure grants the right to read per resource, not per field: an identity that may read the configuration of a gateway reads a shared secret in it as well. With `SECRETS_QUERY` Periscope keeps such values back itself, and everything else stays readable.
+
+- The setting is one KQL query of Resource Graph. Every text in its result is a secret of the source: in any column, also nested in objects and arrays. Write it so that it returns the secret fields and nothing else: a name or an ID it returns is taken out of every result as well.
+- Periscope runs it before every query of the source, in the scope of the source, and takes every occurrence of every secret out of the rows before they are stored: in every text at any depth and in the keys of objects, also where a secret is part of a longer text or written in another case. In its place stands `[redacted]`. This goes by value and not by field, so a query that renames or rearranges a field gets the same. Where one secret is part of another, the longer one goes as a whole. Numbers and other values that are no text are left alone. Describing the source reads no secrets: it lists tables, types and counts.
+- Nothing is kept between two queries: the next query knows a secret that was changed. Every query costs the requests of the secrets query in addition (one per page), which count against the identity's quota at Resource Graph.
+- A text shorter than 8 characters is no secret, because taking it out would blank ordinary words. Periscope ignores it and logs how many it ignored, never which (`secrets query returned values that are too short to be secrets`). An empty text is not counted.
+- All secrets of a source together have at most 32,000 characters: they are searched for in every text of every result, with one pattern that is built for each query.
+- When the secrets cannot be read, the query fails with `source_error` and is not sent: the secrets query failed, an answer could not be read, Resource Graph cut its result off, or it returned more than 32,000 characters of secrets. Periscope repeats nothing of what Resource Graph says about the secrets query, neither to the caller nor in the log, because it could quote a value; the log has `secrets query failed` with the kind of failure. What Resource Graph says about a caller's query goes through the redaction like a row.
+- No secret is written to a log line, an error message or the description of the tool. The description says that some values come back as `[redacted]`.
+- The limits of Resource Graph hold for the secrets query: three `mv-expand` in one query, each of which returns at most 128 rows per resource unless it says `limit` (at most 2,000), and three legs of a `union`. One `mv-expand` can expand several arrays side by side. Return texts (`tostring(…)`): Resource Graph does not page a result whose columns are all dynamic, and a result it cuts off fails every query of the source.
+
+An application gateway that compares a request header with a shared secret holds the secret in up to three places: the header a rewrite rule sets, the pattern of a rewrite rule's condition, and the match values of a custom rule of its firewall policy. One query returns all three:
+
+```kusto
+resources
+| where type in~ ('microsoft.network/applicationgateways', 'microsoft.network/applicationgatewaywebapplicationfirewallpolicies')
+| mv-expand ruleSet = properties.rewriteRuleSets, customRule = properties.customRules limit 2000
+| mv-expand rule = ruleSet.properties.rewriteRules, match = customRule.matchConditions limit 2000
+| mv-expand header = rule.actionSet.requestHeaderConfigurations, condition = rule.conditions, matchValue = match.matchValues limit 2000
+| project
+    headerValue = iff(tostring(header.headerName) =~ 'X-Origin-Secret', tostring(header.headerValue), ''),
+    conditionPattern = iff(tostring(condition.variable) =~ 'http_req_X-Origin-Secret', tostring(condition.pattern), ''),
+    matchValue = iff(tostring(match.matchVariables) has 'X-Origin-Secret', tostring(matchValue), '')
+| extend conditionValues = extract_all('([A-Za-z0-9_-]{16,})', conditionPattern)
+| where isnotempty(headerValue) or isnotempty(conditionPattern) or isnotempty(matchValue)
+```
+
+A pattern is a regular expression around the secret, for example `^(value)$`, or `^(old|new)$` while a secret is exchanged. As a text of its own the pattern is one secret, and it is taken out wherever it occurs as a whole. `conditionValues` adds the values inside it, so a query that returns only a part of the pattern gets `[redacted]` as well; adapt its expression to the characters the secrets are made of.
+
+The variable takes the query as one value, with or without line breaks (`PERISCOPE_SOURCE_0_SECRETS_QUERY`). This form of query was run against Resource Graph: it accepts several arrays in one `mv-expand` and `extract_all`. Try yours in Resource Graph Explorer first: with `| count` at its end it tells how many rows it finds without showing them.
+
+This keeps a secret from being read as it is. A query that cuts the value into pieces or encodes it inside KQL (`substring`, `base64_encode_tostring`, …) gets it past the redaction, so it is no substitute for rotating a secret that was exposed.
 
 ### `redis`
 
