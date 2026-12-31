@@ -507,10 +507,13 @@ resources
     headerValue = iff(tostring(header.headerName) =~ 'X-Origin-Secret', tostring(header.headerValue), ''),
     conditionPattern = iff(tostring(condition.variable) =~ 'http_req_X-Origin-Secret', tostring(condition.pattern), ''),
     matchValue = iff(tostring(match.matchVariables) has 'X-Origin-Secret', tostring(matchValue), '')
+| extend conditionValues = extract_all('([A-Za-z0-9_-]{16,})', conditionPattern)
 | where isnotempty(headerValue) or isnotempty(conditionPattern) or isnotempty(matchValue)
 ```
 
-The variable takes the query as one value, with or without line breaks (`PERISCOPE_SOURCE_0_SECRETS_QUERY`). Try it in Resource Graph Explorer first: with `| count` at its end it tells how many values it finds without showing them.
+A pattern is a regular expression around the secret, for example `^(value)$`, or `^(old|new)$` while a secret is exchanged. As a text of its own the pattern is one secret, and it is taken out wherever it occurs as a whole. `conditionValues` adds the values inside it, so a query that returns only a part of the pattern gets `[redacted]` as well; adapt its expression to the characters the secrets are made of.
+
+The variable takes the query as one value, with or without line breaks (`PERISCOPE_SOURCE_0_SECRETS_QUERY`). This form of query was run against Resource Graph: it accepts several arrays in one `mv-expand` and `extract_all`. Try yours in Resource Graph Explorer first: with `| count` at its end it tells how many rows it finds without showing them.
 
 This keeps a secret from being read as it is. A query that cuts the value into pieces or encodes it inside KQL (`substring`, `base64_encode_tostring`, …) gets it past the redaction, so it is no substitute for rotating a secret that was exposed.
 

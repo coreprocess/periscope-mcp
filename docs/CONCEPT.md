@@ -1504,7 +1504,7 @@ What remains is verification in a real deployment (§12).
 2. **Gateway behaviour** for SSE on `/mcp` (no buffering).
 3. **Exports to a deployed Lighttable,** over its internal address and through its gateway, with a file near the size limit.
 4. **Workspace discovery in a real tenant:** which workspaces Resource Graph returns for a managed identity with *Log Analytics Reader* on single workspaces and on a scope above them, and the configuration page in a real host, also in Safari.
-5. **A secrets query in a real tenant** (§7.7): Resource Graph's limits for the query an operator writes (the number of `mv-expand`, several arrays in one of them, the rows of each), and that it pages a result of more than 1,000 secrets.
+5. **A secrets query in a real tenant** (§7.7): that Resource Graph pages a result of more than 1,000 secrets. The form of the example in `docs/configuration.md` was run against Resource Graph (three `mv-expand`, several arrays in each, `extract_all`); a query of another form is to be tried there before it is set.
 
 **Design**
 
