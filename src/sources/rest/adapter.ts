@@ -36,6 +36,20 @@ const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 /** How long the script's `check` may take while a query is validated. */
 const CHECK_TIMEOUT_MS = 30_000;
 const ERROR_BODY_CHARS = 300;
+/** Headers by which an API says how long to wait and what is left of a quota. */
+const WAIT_HEADER = /^(retry-after|(x-ms-|x-)?ratelimit(-.+)?)$/;
+const MAX_WAIT_HEADERS = 10;
+const WAIT_HEADER_CHARS = 100;
+
+/** The status line of a refused request, with what the API's headers say about waiting and its quota. */
+const statusOf = (response: Response): string => {
+    const waits = [...response.headers]
+        .filter(([name]) => WAIT_HEADER.test(name))
+        .slice(0, MAX_WAIT_HEADERS)
+        .map(([name, value]) => `${name}: ${value.slice(0, WAIT_HEADER_CHARS)}`);
+    const status = `HTTP ${response.status} ${response.statusText}`.trim();
+    return waits.length > 0 ? `${status} (${waits.join(', ')})` : status;
+};
 
 /** Fails the body stream once it exceeds `maxBytes`, so no response can exhaust memory. */
 const limitBody = (response: Response, maxBytes: number): Response => {
@@ -376,10 +390,7 @@ export class RestAdapter implements SourceAdapter, FileProvider {
     ): Promise<unknown[]> {
         if (!response.ok) {
             const text = (await response.text()).trim().slice(0, ERROR_BODY_CHARS);
-            throw new PeriscopeError(
-                'source_error',
-                `HTTP ${response.status} ${response.statusText}${text ? `: ${text}` : ''}`.trim()
-            );
+            throw new PeriscopeError('source_error', `${statusOf(response)}${text ? `: ${text}` : ''}`);
         }
         const contentType = mediaTypeOf(response);
         if (request.method === 'HEAD' || NULL_BODY_STATUSES.has(response.status)) {
@@ -483,7 +494,7 @@ export class RestAdapter implements SourceAdapter, FileProvider {
             }
             if (response.status === 416)
                 throw new PeriscopeError('invalid_argument', 'Requested range not satisfiable');
-            throw new PeriscopeError('source_error', `HTTP ${response.status} ${response.statusText}`.trim());
+            throw new PeriscopeError('source_error', statusOf(response));
         }
         const contentType = mediaTypeOf(response) || 'application/octet-stream';
         const body = response.body

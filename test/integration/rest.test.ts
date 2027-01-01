@@ -207,6 +207,16 @@ const startMock = async (): Promise<Mock> => {
                     res.writeHead(500, { 'content-type': 'text/plain' });
                     res.end('boom');
                     return;
+                case '/v1/throttled':
+                case '/v1/files/throttled.bin':
+                    res.writeHead(429, {
+                        'retry-after': '30',
+                        'x-ms-ratelimit-remaining-reads': '0',
+                        'x-ratelimit-reset': 'x'.repeat(500),
+                        'x-request-id': 'not for the agent',
+                    });
+                    res.end();
+                    return;
                 case '/v1/odd':
                     res.writeHead(999, { 'content-type': 'text/plain' });
                     res.end('odd gateway');
@@ -327,7 +337,7 @@ describe('rest source', () => {
         mock = await startMock();
         harness = await createResultHarness();
         plain = await adapterOf({
-            ALLOW: 'GET /items, GET /items/**, GET /text, GET /files/*, GET /redirect, GET /redirect-out, GET /fail, GET /odd, POST /search',
+            ALLOW: 'GET /items, GET /items/**, GET /text, GET /files/*, GET /redirect, GET /redirect-out, GET /fail, GET /odd, GET /throttled, POST /search',
         });
         scripted = await adapterOf(scriptKeys());
     });
@@ -459,6 +469,15 @@ describe('rest source', () => {
         const odd = await manifestOf(plain, 'GET /odd');
         assert.equal(odd.status, 'failed');
         assert.match(odd.error?.message ?? '', /HTTP 999.*odd gateway/);
+    });
+
+    it('tells how long a throttling API asks to wait, and no other header', async () => {
+        const expected = `HTTP 429 Too Many Requests (retry-after: 30, x-ms-ratelimit-remaining-reads: 0, x-ratelimit-reset: ${'x'.repeat(100)})`;
+        const throttled = await manifestOf(plain, 'GET /throttled');
+        assert.equal(throttled.status, 'failed');
+        assert.equal(throttled.error?.message, expected);
+        const file = linkOf(`${mock.origin}/v1/files/throttled.bin`, 'throttled.bin');
+        await assert.rejects(plain.openFile(file), { code: 'source_error', message: expected });
     });
 
     it('signs in, pages and signs in again through the script', async () => {
