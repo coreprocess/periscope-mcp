@@ -1,7 +1,7 @@
 # An OpenSSH server for the sftp tests: a user who may write everything it can reach, run commands and forward ports,
 # so that only Periscope keeps the tests from changing anything. A second server on port 2222 offers old algorithms
 # only.
-FROM alpine:3.22
+FROM alpine:3.25
 RUN apk add --no-cache openssh-server \
     && ssh-keygen -A \
     && adduser -D -s /bin/sh writer \

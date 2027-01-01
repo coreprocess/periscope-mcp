@@ -15,6 +15,10 @@ const estimateBytes = (value: unknown): number => {
     return 8;
 };
 
+/** What a worker reports as its error is whatever was thrown in it, which need not be an Error. */
+const workerError = (thrown: unknown): Error =>
+    thrown instanceof Error ? thrown : new PeriscopeError('internal', `Parquet worker failed: ${String(thrown)}`);
+
 export interface RowSlice {
     rows: unknown[][];
     estimatedBytes: number;
@@ -59,7 +63,7 @@ export class ParquetPartWriter {
             if (message.type === 'ack') this.#bytes = message.bytes;
             waiter?.resolve(message);
         });
-        worker.on('error', (error) => this.#fail(error));
+        worker.on('error', (error) => this.#fail(workerError(error)));
         worker.on('exit', (code) => {
             if (code !== 0) this.#fail(new PeriscopeError('internal', `Parquet worker exited with code ${code}`));
         });
