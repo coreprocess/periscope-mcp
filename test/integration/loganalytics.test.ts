@@ -161,6 +161,9 @@ describe('log analytics queries that cost the parser much', () => {
         await azure.close();
     });
 
+    /** The queries the calls below started: each holds one of the caller's places until it has ended. */
+    const going: string[] = [];
+
     /** The outcome of each call of a tool in the answers to one body: the code of its refusal, or that it started. */
     const outcomesOf = async (body: unknown): Promise<{ status: number; outcomes: string[]; messages: string[] }> => {
         const response = await fetch(periscope.url, {
@@ -182,6 +185,7 @@ describe('log analytics queries that cost the parser much', () => {
                 error?: { code: string; message: string };
             };
         });
+        going.push(...read.flatMap(({ resultId }) => resultId ?? []));
         return {
             status: response.status,
             outcomes: read.map(({ resultId, error }) => error?.code ?? (resultId ? 'started' : 'nothing')),
@@ -198,8 +202,12 @@ describe('log analytics queries that cost the parser much', () => {
 
     const count = (outcomes: string[], outcome: string): number => outcomes.filter((one) => one === outcome).length;
 
-    /** Waits until none of the caller's queries is going any more. */
+    /**
+     * Waits until none of the caller's queries is going any more: every one that was started has ended. A probe alone
+     * would show only that one place is free.
+     */
     const settled = async (): Promise<void> => {
+        await Promise.all(going.splice(0).map((resultId) => periscope.ended(resultId)));
         for (;;) {
             const probe = await periscope.call('confined-logs', { query: 'AppTraces | take 1' });
             if (!probe.isError) return void (await periscope.ended(probe.body.resultId as string));
