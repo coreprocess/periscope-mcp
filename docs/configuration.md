@@ -565,6 +565,8 @@ Any HTTP API. The query is one HTTP request; the response body becomes the docum
 
 The script is trusted configuration: its own `fetch` calls, such as a sign-in, are not checked against `ALLOW`. Every request that carries the agent's query is.
 
+**Errors.** A response with an error status ends the query with `HTTP <status>` and the first 300 characters of its body. Where the API says how long to wait or what is left of a quota, the message names that too: the headers `Retry-After`, `RateLimit…`, `X-RateLimit-…` and `X-Ms-RateLimit-…`, at most ten of them. Periscope does not wait and send the request again; the agent decides. With a `transform`, the script gets every response, errors included, and decides what becomes of it.
+
 **Signing in as Periscope's identity (`AUTH=azure`).** For APIs that expect an Entra token of the caller: an API behind an app registration that checks an app role, the Dataverse Web API of a CRM, Microsoft Graph, Azure AI Search, Resource Manager.
 
 ```bash
