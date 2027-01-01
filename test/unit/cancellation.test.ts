@@ -74,6 +74,7 @@ describe('cosmos queries that do not come back', () => {
             name: `cosmos-${gateways.length}`,
             description: undefined,
             roles: [],
+            labels: [],
             maxQueryDurationMs: 60_000,
             maxResultBytes: 1024 ** 3,
             endpoint: gateway.endpoint,

@@ -2,6 +2,7 @@ import type { SourceConfig, SourceType } from '../config/sources.ts';
 import type { Manifest } from '../results/types.ts';
 import type { MemberList } from '../sources/adapter.ts';
 import type { SourceRegistry } from '../sources/registry.ts';
+import { takenByRule } from './rule.ts';
 import type { Configuration, GroupEntry } from './types.ts';
 
 /**
@@ -28,22 +29,28 @@ export const discovers = (registry: SourceRegistry, source: string): boolean =>
     registry.peek(source)?.members !== undefined;
 
 /**
- * The groups of a configuration with the entries a caller can use. It asks no source anything, so the same
- * configuration gives the same groups for as long as the server's own settings stay.
+ * The groups of a configuration with the entries a caller can use: the ones a group names, then the ones it takes
+ * by its rule, each discovering source of those as a whole. It asks no source anything, so the same configuration
+ * gives the same groups for as long as the server's own settings stay.
  */
 export const resolveGroups = (
     configuration: Configuration,
     registry: SourceRegistry,
     usable: SourceConfig[]
 ): ResolvedGroup[] =>
-    configuration.groups.map(({ name, description, entries }) => ({
-        name,
-        description,
-        entries: entries.flatMap(({ source: sourceName, members }) => {
-            const source = usable.find((config) => config.name === sourceName);
-            if (!source || discovers(registry, sourceName) !== (members !== undefined)) return [];
-            return [{ source, members }];
-        }),
+    configuration.groups.map((group) => ({
+        name: group.name,
+        description: group.description,
+        entries: [
+            ...group.entries.flatMap(({ source: sourceName, members }): ResolvedEntry[] => {
+                const source = usable.find((config) => config.name === sourceName);
+                if (!source || discovers(registry, sourceName) !== (members !== undefined)) return [];
+                return [{ source, members }];
+            }),
+            ...takenByRule(group, usable).map(
+                (source): ResolvedEntry => ({ source, members: discovers(registry, source.name) ? 'all' : undefined })
+            ),
+        ],
     }));
 
 /**

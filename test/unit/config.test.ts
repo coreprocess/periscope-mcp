@@ -289,6 +289,12 @@ describe('source configuration', () => {
         expectConfigError(() => logs({ ROLES: 'Periscope Operations' }), /PERISCOPE_SOURCE_0_ROLES/);
         expectConfigError(() => logs({ ROLES: `Periscope.${'x'.repeat(120)}` }), /PERISCOPE_SOURCE_0_ROLES/);
         expectConfigError(() => logs({ ALLOW_CROSS_RESOURCE: 'never' }), /PERISCOPE_SOURCE_0_ALLOW_CROSS_RESOURCE/);
+        // labels say what a source is, for the rules of source groups
+        assert.deepEqual(open.labels, []);
+        assert.deepEqual(logs({ LABELS: 'logs, platform ,logs' })?.labels, ['logs', 'platform']);
+        expectConfigError(() => logs({ LABELS: 'Logs of the platform' }), /PERISCOPE_SOURCE_0_LABELS/);
+        const tooMany = Array.from({ length: 21 }, (_, index) => `label-${index}`).join(',');
+        expectConfigError(() => logs({ LABELS: tooMany }), /PERISCOPE_SOURCE_0_LABELS/);
     });
 
     it('parses the secrets query of a resource graph source and takes none that is empty', () => {

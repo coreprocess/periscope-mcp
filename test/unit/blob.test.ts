@@ -31,6 +31,7 @@ describe('blob source with more containers than it lists', () => {
             name: 'files',
             description: undefined,
             roles: [],
+            labels: [],
             maxQueryDurationMs: 60_000,
             maxResultBytes: 1024,
             connectionString: undefined,

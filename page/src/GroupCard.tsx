@@ -1,7 +1,8 @@
 import { Badge, Button, Caption1, Card, Field, Input, makeStyles, Text, tokens } from '@fluentui/react-components';
 import type { ConfigurationOptions, SourceGroup } from '../../src/configuration/types.ts';
 import { AddSourceDialog } from './AddSourceDialog.tsx';
-import { addEntry, describeGroup, descriptionProblem, removeEntry, removeGroup, rowsOf } from './model.ts';
+import { addEntry, describeGroup, descriptionProblem, removeEntry, removeGroup, rowsOf, setRule } from './model.ts';
+import { RuleSection } from './RuleSection.tsx';
 
 const useStyles = makeStyles({
     card: { display: 'flex', flexDirection: 'column', gap: tokens.spacingVerticalS },
@@ -18,7 +19,7 @@ const useStyles = makeStyles({
     label: { flexGrow: 1, display: 'flex', flexDirection: 'column', minWidth: 0, overflowWrap: 'anywhere' },
 });
 
-/** One group: its name, its description and its sources, each of which can be taken out again. */
+/** One group: its name, its description, the sources it names, each of which can be taken out again, and its rule. */
 export function GroupCard({
     group,
     groups,
@@ -51,7 +52,7 @@ export function GroupCard({
                     onChange={(_, data) => onChange(describeGroup(groups, group.name, data.value))}
                 />
             </Field>
-            {rows.length === 0 && <Caption1>No sources yet.</Caption1>}
+            {rows.length === 0 && !group.all && <Caption1>No sources yet.</Caption1>}
             <ul className={styles.rows}>
                 {rows.map((row) => (
                     <li key={row.key} className={styles.row} data-entry={row.key} data-missing={row.missing}>
@@ -75,6 +76,11 @@ export function GroupCard({
                     </li>
                 ))}
             </ul>
+            <RuleSection
+                group={group}
+                options={options}
+                onChange={(rule) => onChange(setRule(groups, group.name, rule))}
+            />
             <div>
                 <AddSourceDialog
                     group={group}

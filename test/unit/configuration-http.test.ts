@@ -938,6 +938,20 @@ describe('a server that requires a configuration', () => {
         );
     });
 
+    it('offers through a group with a rule every source that fits, without naming one', async () => {
+        const data: Carried = {
+            value: {
+                version: 1,
+                groups: [{ name: 'data', description: 'Data', entries: [], all: { exceptTypes: ['loganalytics'] } }],
+            },
+        };
+        assert.deepEqual((await periscope.toolNames(data)).sort(), ['data', ...RESULTS].sort());
+        assert.deepEqual(await periscope.rows('data', { source: 'orders', query: 'GET x' }, data), [['orders']]);
+        const logs = await periscope.call('data', { source: 'fixed-logs' }, data);
+        assert.equal(logs.isError, true);
+        assert.equal(azure.queries.length, 0);
+    });
+
     it('lets a host configure: there the requirement plays no part', async () => {
         assert.deepEqual(await periscope.toolNames(CONFIGURING), [
             'get_configuration_options',
@@ -1015,6 +1029,22 @@ describe('a configuration and the roles of a caller', () => {
         const hidden = await outsider.callTool({ name: 'get_result', arguments: { resultId } });
         assert.equal(hidden.isError, true);
         assert.equal((await member.callTool({ name: 'get_result', arguments: { resultId } })).isError, undefined);
+    });
+
+    it('takes by a rule only the sources the caller may use', async () => {
+        const value = { version: 1, groups: [{ name: 'everything', entries: [], all: { except: ['fixed-logs'] } }] };
+        const described = async (roles: string[]): Promise<string> => {
+            const { tools } = await (await connect(roles, value)).listTools();
+            return tools.find((tool) => tool.name === 'everything')?.description ?? '';
+        };
+        assert.match(
+            await described(['Periscope.Reader']),
+            /A group of sources: orders \(redis\), all-logs \(loganalytics, all its members\)\./
+        );
+        assert.match(
+            await described(['Periscope.Finance']),
+            /A group of sources: orders \(redis\), finance \(redis\), all-logs \(loganalytics, all its members\)\./
+        );
     });
 });
 

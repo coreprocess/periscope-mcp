@@ -18,6 +18,7 @@ const config = {
     name: 'files',
     type: 'blob',
     roles: [],
+    labels: [],
     maxQueryDurationMs: 60_000,
     maxResultBytes: 1024,
 } as unknown as SourceConfig;
