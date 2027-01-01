@@ -7,9 +7,47 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { LogAnalyticsSourceConfig } from '../../src/config/sources.ts';
 import { QueryRejectedError } from '../../src/core/errors.ts';
 import { nullLoggers } from '../../src/core/logger.ts';
-import { isSplittable, LogAnalyticsAdapter, resolveTimespan } from '../../src/sources/loganalytics/adapter.ts';
+import {
+    errorTextOf,
+    isSplittable,
+    LogAnalyticsAdapter,
+    resolveTimespan,
+} from '../../src/sources/loganalytics/adapter.ts';
 import { waysOutWithoutSuchACall } from '../helpers/kql-attacks.ts';
 import { createResultHarness, noLimit, type ResultHarness } from '../helpers/results.ts';
+
+/** What the query API answers for a result over one of its limits, as it was measured: the reason is three levels down. */
+const tooLarge = (limit: string) => ({
+    code: 'PartialError',
+    message: 'There were some errors when processing your query.',
+    details: [
+        {
+            code: 'EngineError',
+            message: 'Something went wrong processing your query on the server.',
+            innererror: {
+                code: '-2133196797',
+                message: `The results of this query exceed the set limit of ${limit}, so not all records were returned (E_QUERY_RESULT_SET_TOO_LARGE, 0x80DA0003). See https://aka.ms/kustoquerylimits for more information and possible solutions.`,
+                severity: 2,
+                severityName: 'Error',
+            },
+        },
+    ],
+});
+
+/** What it answers for a query that names a column the table does not have, as it was measured. */
+const WRONG_QUERY = {
+    message: 'The request had some invalid properties',
+    code: 'BadArgumentError',
+    correlationId: '00000000-0000-0000-0000-000000000000',
+    innererror: {
+        code: 'SemanticError',
+        message: 'A semantic error occurred.',
+        innererror: {
+            code: 'SEM0100',
+            message: "'where' operator: Failed to resolve column or scalar expression named 'NoSuchColumn'",
+        },
+    },
+};
 
 /** Mock of the Log Analytics query API: one row per minute; windows over 6h are "too large". */
 const startMock = (): Promise<{ server: Server; url: string; requests: { query: string; timespan: string }[] }> =>
@@ -48,13 +86,17 @@ const startMock = (): Promise<{ server: Server; url: string; requests: { query: 
                     );
                     return;
                 }
+                if (query.includes('NoSuchColumn')) {
+                    res.statusCode = 400;
+                    res.end(JSON.stringify({ error: WRONG_QUERY }));
+                    return;
+                }
                 if (end - start > 6 * 3_600_000) {
+                    // the service answers with a part of the rows and says beside them that they are not all
                     res.end(
                         JSON.stringify({
-                            error: {
-                                code: 'PartialError',
-                                message: 'Query result set has exceeded the internal record count limit',
-                            },
+                            tables: [{ name: 'PrimaryResult', columns: [], rows: [] }],
+                            error: tooLarge('64000000 bytes'),
                         })
                     );
                     return;
@@ -419,6 +461,40 @@ describe('log analytics source', () => {
         const { manifest } = await harness.service.snapshot(resultId);
         assert.equal(manifest.status, 'failed');
         assert.equal(manifest.error?.code, 'too_large');
+        // the limit the service named is passed on, with what to do about it
+        assert.match(
+            manifest.error?.message ?? '',
+            /exceed the set limit of 64000000 bytes.*possible solutions\. The query cannot be split into time windows/
+        );
+    });
+
+    it('passes on the reason the service gives, from whatever level of its answer', async () => {
+        const resultId = await harness.run(adapter, 'AppTraces | where NoSuchColumn == 1', null, { timespan: 'PT1H' });
+        const { manifest } = await harness.service.snapshot(resultId);
+        assert.equal(manifest.status, 'failed');
+        assert.equal(manifest.error?.code, 'source_error');
+        assert.equal(
+            manifest.error?.message,
+            "The request had some invalid properties A semantic error occurred. 'where' operator: Failed to resolve " +
+                "column or scalar expression named 'NoSuchColumn'"
+        );
+
+        assert.equal(errorTextOf(tooLarge('500000 records')).startsWith('There were some errors'), true);
+        assert.match(errorTextOf(tooLarge('500000 records')), /exceed the set limit of 500000 records/);
+        // nothing is read from what is no error, a message is not repeated, and a deep answer has an end
+        for (const none of [undefined, null, 'text', 7, [], {}, { message: 7 }, { details: 'x', innererror: [] }]) {
+            assert.equal(errorTextOf(none), '');
+        }
+        assert.equal(errorTextOf({ message: 'Same.', innererror: { message: ' Same. ' } }), 'Same.');
+        const deep = { message: 'level' };
+        let innermost: Record<string, unknown> = deep;
+        for (let level = 0; level < 50; level++) {
+            const next = { message: `level ${level}` };
+            innermost.innererror = next;
+            innermost = next;
+        }
+        assert.equal(errorTextOf(deep), 'level level 0 level 1 level 2 level 3 level 4');
+        assert.equal(errorTextOf({ message: 'x'.repeat(5000) }).length, 2000);
     });
 
     it('describes table schemas', async () => {

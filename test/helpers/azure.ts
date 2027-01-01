@@ -121,10 +121,25 @@ export const startFakeAzure = async (workspaces: FakeWorkspace[]): Promise<FakeA
             const { query } = body as { query: string };
             azure.queries.push({ workspaceId, authorization, query });
             if (azure.resultsTooLarge) {
-                response.statusCode = 400;
+                // as the service answers: a part of the rows, and the reason in the inner error of a detail
                 response.end(
                     JSON.stringify({
-                        error: { code: 'BadArgumentError', message: 'The response size exceeds the limit' },
+                        tables: [{ name: 'PrimaryResult', columns: [], rows: [] }],
+                        error: {
+                            code: 'PartialError',
+                            message: 'There were some errors when processing your query.',
+                            details: [
+                                {
+                                    code: 'EngineError',
+                                    message: 'Something went wrong processing your query on the server.',
+                                    innererror: {
+                                        code: '-2133196797',
+                                        message:
+                                            'The results of this query exceed the set limit of 500000 records, so not all records were returned (E_QUERY_RESULT_SET_TOO_LARGE, 0x80DA0003). See https://aka.ms/kustoquerylimits for more information and possible solutions.',
+                                    },
+                                },
+                            ],
+                        },
                     })
                 );
                 return;
