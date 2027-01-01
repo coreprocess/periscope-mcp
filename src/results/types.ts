@@ -77,6 +77,8 @@ export interface Manifest {
     blobCount?: number;
     blobBytes?: number;
     mayContainDuplicates?: boolean;
+    /** The result ended at the limit its query set: the source may hold more. */
+    limitReached?: boolean;
     createdAt: string;
     completedAt?: string;
     expiresAt: string;

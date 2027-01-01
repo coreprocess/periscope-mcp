@@ -91,6 +91,33 @@ describe('blob source', () => {
         assert.match(String(window.rows[0]?.[3]), /^files\/[A-Za-z0-9_-]{22}\/e~/);
     });
 
+    it('ends a listing at the limit of the query and says so', async () => {
+        const limited = await harness.run(adapter, '', undefined, { limit: 3 });
+        const first = await harness.service.snapshot(limited);
+        assert.equal(first.manifest.status, 'succeeded', JSON.stringify(first.manifest.error));
+        assert.deepEqual(
+            [first.manifest.rowCount, first.manifest.blobCount, first.manifest.limitReached],
+            [3, 3, true]
+        );
+        // the glob is applied before the limit
+        const pdfs = await harness.run(adapter, 'invoices/**/*.pdf', undefined, { limit: 2 });
+        const second = await harness.service.snapshot(pdfs);
+        const window = await harness.service.readRows(pdfs, 0, 10, ['name']);
+        assert.deepEqual(
+            window.rows.map((r) => r[0]),
+            ['invoices/2025/c.pdf', 'invoices/2026/01/a.pdf']
+        );
+        assert.equal(second.manifest.limitReached, true);
+        const all = await harness.run(adapter, '', undefined, { limit: 100 });
+        const third = await harness.service.snapshot(all);
+        assert.deepEqual([third.manifest.rowCount, third.manifest.limitReached], [7, undefined]);
+        for (const limit of [0, 1.5, '3']) {
+            await assert.rejects(adapter.validate('', undefined, { limit }), (error: unknown) => {
+                return isPeriscopeError(error) && error.code === 'invalid_argument';
+            });
+        }
+    });
+
     it('hands the abort signal to the client with every request', async () => {
         const prepared = await adapter.validate('logs/**', undefined, {});
         const stream = await adapter.execute(prepared, {

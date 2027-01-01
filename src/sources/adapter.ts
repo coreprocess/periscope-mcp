@@ -108,6 +108,8 @@ export interface DocumentStream {
     mayContainDuplicates?: () => boolean;
     /** Blob results: number and total size of referenced blobs. */
     blobTotals?: () => { count: number; bytes: number };
+    /** Set when the stream ended at the limit the caller set, so the source may hold more. */
+    limitReached?: () => boolean;
 }
 
 export type ResultStream = TabularStream | DocumentStream;

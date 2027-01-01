@@ -31,6 +31,7 @@ const optionsSchema = z
         container: z.string().min(1).optional(),
         tagFilter: z.string().min(1).optional(),
         include: z.array(z.enum(includeValues)).optional(),
+        limit: z.number().int().min(1).optional(),
     })
     .strict();
 
@@ -38,6 +39,8 @@ interface Plan {
     container: string | undefined;
     tagFilter: string | undefined;
     include: Set<(typeof includeValues)[number]>;
+    /** The listing ends with this many blobs, if it has that many. */
+    limit: number | undefined;
 }
 
 const toRow = (container: string, item: BlobItem, context: ExecutionContext, include: Plan['include']) => {
@@ -113,12 +116,14 @@ export class BlobAdapter implements SourceAdapter, FileProvider {
                 "Query is a glob: '**' matches across '/', '*' and '?' within one path segment; no wildcard means prefix.",
                 "Examples: 'invoices/2026/**/*.pdf', 'logs/app-*.log', 'exports/' (everything under a prefix).",
                 "options.tagFilter uses blob index tag syntax, e.g. \"status = 'open' AND year >= '2026'\".",
+                'A prefix can hold millions of blobs: set options.limit to see some of them or to learn whether there are any, and list one level without a query (path `container/prefix/`) to find a narrower prefix.',
                 'Each row has a `file` path: read text and images with read_result(file=…), export other files with export_result(files=[…]), if you have that tool.',
             ],
             options: {
                 container: `string: container${this.config.container ? ` (default '${this.config.container}')` : ' (required unless tagFilter is used)'}`,
                 tagFilter: 'string: blob index tag filter expression',
                 include: "array of 'metadata', 'tags', 'versions', 'snapshots'",
+                limit: 'number: the listing ends with this many blobs; the result then says `limitReached`',
             },
             params: 'not used',
             readOnlyLayers: [
@@ -138,7 +143,12 @@ export class BlobAdapter implements SourceAdapter, FileProvider {
             throw new PeriscopeError('invalid_argument', 'options.container is required (or use options.tagFilter)');
         }
         compileGlob(query);
-        const plan: Plan = { container, tagFilter: opts.tagFilter, include: new Set(opts.include ?? []) };
+        const plan: Plan = {
+            container,
+            tagFilter: opts.tagFilter,
+            include: new Set(opts.include ?? []),
+            limit: opts.limit,
+        };
         return { query, params: null, options: opts, plan };
     }
 
@@ -154,6 +164,8 @@ export class BlobAdapter implements SourceAdapter, FileProvider {
             count++;
             bytes += row.size;
         };
+        const limit = plan.limit ?? Number.POSITIVE_INFINITY;
+        const limitReached = (): boolean => count >= limit;
         const listing = async function* (): AsyncGenerator<unknown[]> {
             if (plan.tagFilter) {
                 const iterator = plan.container
@@ -163,6 +175,7 @@ export class BlobAdapter implements SourceAdapter, FileProvider {
                     if (context.signal.aborted) return;
                     const rows: unknown[] = [];
                     for (const match of page.blobs) {
+                        if (limitReached()) break;
                         await inTurn(abortSignal);
                         if (!glob.matches(match.name)) continue;
                         const blob = client.getContainerClient(match.containerName).getBlobClient(match.name);
@@ -187,6 +200,7 @@ export class BlobAdapter implements SourceAdapter, FileProvider {
                         rows.push(row);
                     }
                     if (rows.length) yield rows;
+                    if (limitReached()) return;
                 }
                 return;
             }
@@ -206,15 +220,19 @@ export class BlobAdapter implements SourceAdapter, FileProvider {
                     (item) => glob.matches(item.name),
                     abortSignal
                 );
-                const rows = matching.map((item) => toRow(plan.container as string, item, context, plan.include));
+                const rows = matching
+                    .slice(0, limit - count)
+                    .map((item) => toRow(plan.container as string, item, context, plan.include));
                 for (const row of rows) track(row);
                 if (rows.length) yield rows;
+                if (limitReached()) return;
             }
         };
         return {
             format: 'ndjson',
             batches: listing(),
             blobTotals: () => ({ count, bytes }),
+            limitReached,
         } satisfies DocumentStream;
     }
 

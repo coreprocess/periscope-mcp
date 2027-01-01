@@ -328,7 +328,7 @@ The call has a time limit of 45 s that covers connecting to the source, if that 
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `postgres`, `oracle`, `mssql`, `mysql` | `explain` (the result is the execution plan instead of data)                                         |
 | `cosmos`                      | `database`, `container` (required), `partitionKey`                                                            |
-| `blob`                        | `container`, `tagFilter` (blob index tag expression), `include` (`metadata`, `tags`, `versions`, `snapshots`) |
+| `blob`                        | `container`, `tagFilter` (blob index tag expression), `include` (`metadata`, `tags`, `versions`, `snapshots`), `limit` (the listing ends with this many blobs) |
 | `loganalytics`                | `timespan` (ISO 8601 duration or interval)                                                                    |
 | `resourcegraph`               | (none); the scope is configured                                                                               |
 | `redis`                       | `values` (with `SCAN`: also fetch each key's type, TTL and value, i.e. a key export)                          |
@@ -404,6 +404,8 @@ get_result(resultId, wait?) → metadata
 | `error`                                | For `failed`: a code, a message, and whether partial data is available                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
 For blob, SFTP, KIM and REST results, `content` also contains `blobCount` and `blobBytes`: the number and total size of the referenced blobs or files, offloaded KIM contents or linked REST responses (as far as the API reported their size).
+
+A blob listing that ended at the `limit` of its query says `limitReached`: the source may hold more blobs that match.
 
 While `running`, the response contains `progress` (`rows`, `bytes`, `files`, elapsed time) and all metadata known so far. Once the query has ended, `wait` waits for the end of a running export instead.
 
@@ -770,7 +772,7 @@ The manifest is the same JSON document for every source type: what the data look
   - **Parquet:** `compression` is absent (Parquet compresses internally).
   - Everything else is identical.
 - **For a query that did not succeed,** `status` is `failed` or `cancelled`, `files` lists the parts written until then, `rowCount` counts the rows in them, and `error` says why.
-- **For blob results,** `files` lists the listing parts, and the manifest adds `blobCount` and `blobBytes` (the total size of the referenced blobs). The blobs themselves are not in the export; their `file` values in the listing are for `export_result` with `files`. SFTP results carry the same two fields for the listed files, KIM results for their offloaded contents.
+- **For blob results,** `files` lists the listing parts, and the manifest adds `blobCount` and `blobBytes` (the total size of the referenced blobs). The blobs themselves are not in the export; their `file` values in the listing are for `export_result` with `files`. A listing that ended at the `limit` of its query has `limitReached`. SFTP results carry the same two fields for the listed files, KIM results for their offloaded contents.
 
 ---
 

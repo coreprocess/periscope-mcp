@@ -109,6 +109,7 @@ const describeResult = (context: ToolContext, { manifest, state }: ResultSnapsho
         ...(active && state ? { progress: { ...state.progress, elapsedMs: state.stats.elapsedMs } } : {}),
         stats: state?.stats ?? null,
         ...(manifest.mayContainDuplicates ? { mayContainDuplicates: true } : {}),
+        ...(manifest.limitReached ? { limitReached: true } : {}),
         error: manifest.error ?? null,
     };
 };

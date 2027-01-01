@@ -685,7 +685,7 @@ cannot be brought up to date, since these algorithms no longer protect against a
 | `mssql` | object for `@name` | `explain` (estimated plan, `SET SHOWPLAN_TEXT`) |
 | `mysql` | array for `?` | `explain` (the server's `EXPLAIN` of the statement) |
 | `cosmos` | `{ "@name": value }` or `[{ name, value }]` | `database`, `container` (required), `partitionKey` |
-| `blob` | not used | `container`, `tagFilter`, `include` (`metadata`, `tags`, `versions`, `snapshots`) |
+| `blob` | not used | `container`, `tagFilter`, `include` (`metadata`, `tags`, `versions`, `snapshots`), `limit` |
 | `loganalytics` | not used | `timespan` (ISO 8601 duration or `start/end` interval) |
 | `resourcegraph` | not used | none |
 | `redis` | not used | `values` (with `SCAN`: fetch type, TTL and value of every key) |

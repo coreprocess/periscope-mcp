@@ -31,6 +31,7 @@ const describeParts = (manifest: Manifest): Buffer => {
         blobCount: manifest.blobCount,
         blobBytes: manifest.blobBytes,
         mayContainDuplicates: manifest.mayContainDuplicates,
+        limitReached: manifest.limitReached,
         createdAt,
         completedAt,
         error: manifest.error,
