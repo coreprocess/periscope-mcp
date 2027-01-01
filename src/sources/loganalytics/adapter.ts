@@ -334,6 +334,7 @@ export class LogAnalyticsAdapter implements SourceAdapter {
                     : 'Workspace tables for Application Insights: AppRequests, AppDependencies, AppTraces, AppExceptions, AppEvents, AppMetrics.',
                 'A single query returns at most ~500k rows / ~100 MB. Row-level queries larger than that are split into time windows automatically; aggregate first otherwise.',
                 'Control commands (starting with ".") are not available.',
+                "A name that is also a KQL keyword (first, last, latest, earliest, time, sql, …) needs brackets wherever it is used: ['latest'].",
                 ...(this.config.allowCrossResource
                     ? []
                     : [
