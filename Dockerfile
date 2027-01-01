@@ -2,9 +2,9 @@
 
 FROM node:26.15.1-trixie-slim AS base
 WORKDIR /app
+# Node.js no longer brings Corepack, so npm installs it. Corepack takes the version of pnpm from package.json.
+RUN npm install --global corepack@0.37.0 && corepack enable
 COPY package.json pnpm-lock.yaml ./
-# Node.js ships no Corepack any more: npm installs pnpm in the version that packageManager names (package.json).
-RUN npm install --global "$(node -p "require('./package.json').packageManager")"
 COPY patches ./patches
 
 # Production dependencies only, installed from scratch.
