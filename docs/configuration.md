@@ -122,6 +122,7 @@ Keys for every source:
 |---|---|
 | `DESCRIPTION` | Starts the description of the source's tool; describe what the data is |
 | `ROLES` | App roles, comma-separated: only callers who hold one of them see and use the source. Default: none, every caller may (see *Access per source* below) |
+| `LABELS` | Labels, comma-separated, each `[a-z0-9_-]{1,64}`, at most 20: what the source is, whatever its type (for example `logs`). A source group can take or leave out sources by them (see *Source groups* below). They grant nothing, and no agent sees them. Default: none |
 | `MAX_QUERY_DURATION` | ISO 8601 duration, overrides the global default. For sources queried over HTTP (`loganalytics`, `resourcegraph`, `kim`, `rest`) it is also how long Periscope waits for an answer; Log Analytics itself ends a query after ten minutes |
 | `MAX_RESULT_BYTES` | Overrides the global default |
 
@@ -169,6 +170,11 @@ describes the configuration, the tools and the page.
 - `PERISCOPE_CONFIGURATION=required` makes Periscope offer nothing to a request without a configuration. Set it
   where the server is used only through a host that configures; a request that lost its configuration then does not
   fall back to every source.
+- A group can take sources by a rule instead of naming them: every source, the ones of some types or with some
+  labels (`LABELS`), or all but those, without the ones it leaves out. A source that is added to the server then
+  shows in every group whose rule fits, for the callers whose roles allow it, without anybody storing the
+  configuration again. Give a source a label where its type does not say what it is: a `rest` source that reads
+  logs gets `LABELS=logs`, and the group of the logs takes the label beside its types.
 - Nothing is stored in Periscope, and without a configuration (and without `required`) nothing changes.
 
 ### `postgres`

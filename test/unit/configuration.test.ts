@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { parseSources } from '../../src/config/env.ts';
-import { RESULT_TOOLS, type SourceConfig } from '../../src/config/sources.ts';
+import { RESULT_TOOLS, SOURCE_TYPES, type SourceConfig } from '../../src/config/sources.ts';
 import {
     CONFIGURATION_TOOL_TIMEOUT_MS,
     MAX_CONFIGURATION_BYTES,
     readRequestedConfiguration,
 } from '../../src/configuration/extension.ts';
 import { coversResult, membersOf, resolveGroups, uncoveredBy } from '../../src/configuration/groups.ts';
+import { MAX_EXCEPTIONS_PER_RULE } from '../../src/configuration/limits.ts';
 import { CONFIGURATION_TOOLS } from '../../src/configuration/names.ts';
 import {
     describeOptions,
@@ -16,7 +17,7 @@ import {
     optionsSummary,
     validateConfiguration,
 } from '../../src/configuration/options.ts';
-import type { Configuration, ConfigurationOptions } from '../../src/configuration/types.ts';
+import type { Configuration, ConfigurationOptions, GroupRule } from '../../src/configuration/types.ts';
 import { parseConfiguration } from '../../src/configuration/value.ts';
 import { nullLoggers } from '../../src/core/logger.ts';
 import type { Manifest, ResultScope } from '../../src/results/types.ts';
@@ -108,6 +109,7 @@ describe('the value of a configuration', () => {
         version: 1,
         groups: [{ name: 'ops', description: '', entries: [], ...overrides }],
     });
+    const manyNames = (count: number): string[] => Array.from({ length: count }, (_, index) => `source-${index}`);
 
     it('is a version and groups of entries, and comes back in a normal form', () => {
         const parsed = parseConfiguration({
@@ -147,6 +149,54 @@ describe('the value of a configuration', () => {
             ok: true,
             configuration: { version: 1, groups: [] },
         });
+    });
+
+    it('takes a rule for a group: every source, or the ones of some types, but the ones it leaves out', () => {
+        const ruleOf = (all: unknown) => {
+            const parsed = parseConfiguration(group({ all }));
+            assert.equal(parsed.ok, true, JSON.stringify(all));
+            return parsed.ok ? parsed.configuration.groups[0]?.all : undefined;
+        };
+        assert.deepEqual(ruleOf({}), { except: [] });
+        assert.deepEqual(ruleOf({ types: ['redis', 'blob', 'redis'], except: ['b', 'a', 'b'] }), {
+            types: ['redis', 'blob'],
+            except: ['b', 'a'],
+        });
+        assert.deepEqual(ruleOf({ exceptTypes: ['loganalytics'] }), { exceptTypes: ['loganalytics'], except: [] });
+        // a type the server does not know is said when the configuration is checked; here it only reads like one
+        assert.deepEqual(ruleOf({ types: ['later'] }), { types: ['later'], except: [] });
+        // a group without a rule has none in its normal form
+        const plain = parseConfiguration(group({}));
+        assert.equal(plain.ok && 'all' in (plain.configuration.groups[0] ?? {}), false);
+
+        assert.deepEqual(ruleOf({ labels: ['logs', 'logs'], types: ['redis'] }), {
+            types: ['redis'],
+            labels: ['logs'],
+            except: [],
+        });
+        assert.deepEqual(ruleOf({ exceptLabels: ['logs'] }), { exceptLabels: ['logs'], except: [] });
+        // a rule says which sources to take or which not to, never both
+        for (const all of [
+            { types: ['redis'], exceptTypes: ['blob'] },
+            { labels: ['logs'], exceptTypes: ['blob'] },
+            { types: ['redis'], exceptLabels: ['logs'] },
+            { labels: ['logs'], exceptLabels: ['shop'] },
+        ]) {
+            assert.match(problemsOf(group({ all }))[0] ?? '', /^groups\[0]\.all: says both which sources to take/);
+        }
+        assert.match(problemsOf(group({ all: { labels: [] } }))[0] ?? '', /^groups\[0]\.all\.labels: names no label/);
+        assert.match(
+            problemsOf(group({ all: { labels: ['Not A Label'] } }))[0] ?? '',
+            /^groups\[0]\.all\.labels\[0]: /
+        );
+        assert.match(problemsOf(group({ all: { types: [] } }))[0] ?? '', /^groups\[0]\.all\.types: names no type/);
+        assert.match(problemsOf(group({ all: { types: ['Redis!'] } }))[0] ?? '', /^groups\[0]\.all\.types\[0]: /);
+        assert.match(problemsOf(group({ all: { except: ['Not A Name'] } }))[0] ?? '', /^groups\[0]\.all\.except\[0]: /);
+        for (const all of [true, 'all', [], { members: 'all' }, { types: 'redis' }, { except: 'orders' }]) {
+            problemsOf(group({ all }));
+        }
+        assert.equal(parseConfiguration(group({ all: { except: manyNames(MAX_EXCEPTIONS_PER_RULE) } })).ok, true);
+        problemsOf(group({ all: { except: manyNames(MAX_EXCEPTIONS_PER_RULE + 1) } }));
     });
 
     it('is refused in any other form, with what is wrong and where', () => {
@@ -263,7 +313,13 @@ describe('a configuration applied to the sources of a caller', () => {
         const add = (index: number, keys: Record<string, string>): void => {
             for (const [key, value] of Object.entries(keys)) env[`PERISCOPE_SOURCE_${index}_${key}`] = value;
         };
-        add(0, { NAME: 'orders', TYPE: 'redis', HOST: 'localhost', DESCRIPTION: 'Orders of the shop' });
+        add(0, {
+            NAME: 'orders',
+            TYPE: 'redis',
+            HOST: 'localhost',
+            DESCRIPTION: 'Orders of the shop',
+            LABELS: 'shop, cache',
+        });
         add(1, { NAME: 'finance', TYPE: 'redis', HOST: 'localhost', ROLES: 'Periscope.Finance' });
         add(2, { NAME: 'fixed-logs', TYPE: 'loganalytics', WORKSPACE_ID: FIXED_WORKSPACE_ID, ENDPOINT: endpoint });
         add(3, {
@@ -297,6 +353,10 @@ describe('a configuration applied to the sources of a caller', () => {
     const configured = (entries: Configuration['groups'][number]['entries'], name = 'ops'): Configuration => ({
         version: 1,
         groups: [{ name, description: '', entries }],
+    });
+    const ruled = (rule: GroupRule, entries: Configuration['groups'][number]['entries'] = []): Configuration => ({
+        version: 1,
+        groups: [{ name: 'ops', description: '', entries, all: rule }],
     });
     const withoutFinance = (): SourceConfig[] => all.filter((source) => source.name !== 'finance');
     const entriesOf = (configuration: Configuration, usable = all) =>
@@ -345,7 +405,89 @@ describe('a configuration applied to the sources of a caller', () => {
     it('asks no source anything to form the groups', () => {
         const before = azure.graphRequests.length;
         resolveGroups(configured([{ source: 'all-logs', members: [memberIdOf(ALPHA)] }]), registry, all);
+        resolveGroups(ruled({ except: [] }), registry, all);
         assert.equal(azure.graphRequests.length, before);
+    });
+
+    it('takes by the rule of a group every source that fits, also one that is added later', () => {
+        assert.deepEqual(entriesOf(ruled({ except: [] })), [
+            [
+                ['orders', undefined],
+                ['finance', undefined],
+                ['fixed-logs', undefined],
+                // a discovering source is taken as a whole
+                ['all-logs', 'all'],
+            ],
+        ]);
+        assert.deepEqual(entriesOf(ruled({ types: ['loganalytics'], except: [] })), [
+            [
+                ['fixed-logs', undefined],
+                ['all-logs', 'all'],
+            ],
+        ]);
+        assert.deepEqual(entriesOf(ruled({ exceptTypes: ['loganalytics'], except: ['orders', 'gone'] })), [
+            [['finance', undefined]],
+        ]);
+        assert.deepEqual(entriesOf(ruled({ types: ['blob'], except: [] })), [[]]);
+        // a label says what a source is whatever its type: it takes a source beside the types, and leaves one out
+        assert.deepEqual(entriesOf(ruled({ types: ['loganalytics'], labels: ['shop'], except: [] })), [
+            [
+                ['orders', undefined],
+                ['fixed-logs', undefined],
+                ['all-logs', 'all'],
+            ],
+        ]);
+        assert.deepEqual(entriesOf(ruled({ labels: ['cache', 'nobody'], except: [] })), [[['orders', undefined]]]);
+        assert.deepEqual(entriesOf(ruled({ labels: ['nobody'], except: [] })), [[]]);
+        assert.deepEqual(entriesOf(ruled({ exceptTypes: ['loganalytics'], exceptLabels: ['shop'], except: [] })), [
+            [['finance', undefined]],
+        ]);
+        assert.deepEqual(entriesOf(ruled({ exceptLabels: ['shop'], except: ['all-logs'] })), [
+            [
+                ['finance', undefined],
+                ['fixed-logs', undefined],
+            ],
+        ]);
+        // roles come first here, too: a rule takes only what the caller may use
+        assert.deepEqual(entriesOf(ruled({ types: ['redis'], except: [] }), withoutFinance()), [
+            [['orders', undefined]],
+        ]);
+
+        // an entry decides for its source: named first and as it is named, also where it is left out
+        const alpha = memberIdOf(ALPHA);
+        assert.deepEqual(
+            entriesOf(ruled({ types: ['loganalytics'], except: [] }, [{ source: 'all-logs', members: [alpha] }])),
+            [
+                [
+                    ['all-logs', [alpha]],
+                    ['fixed-logs', undefined],
+                ],
+            ]
+        );
+        assert.deepEqual(entriesOf(ruled({ types: ['loganalytics'], except: [] }, [{ source: 'all-logs' }])), [
+            [['fixed-logs', undefined]],
+        ]);
+
+        // a source the server gets later joins without a change to the configuration, one that goes leaves
+        const [later] = parseSources(
+            {
+                PERISCOPE_SOURCE_N: '1',
+                PERISCOPE_SOURCE_0_NAME: 'cache',
+                PERISCOPE_SOURCE_0_TYPE: 'redis',
+                PERISCOPE_SOURCE_0_HOST: 'localhost',
+            },
+            { maxQueryDurationMs: 60_000, maxResultBytes: 1024 }
+        );
+        assert.ok(later);
+        const redis = ruled({ types: ['redis'], except: [] });
+        assert.deepEqual(entriesOf(redis, [...all, later]), [
+            [
+                ['orders', undefined],
+                ['finance', undefined],
+                ['cache', undefined],
+            ],
+        ]);
+        assert.deepEqual(entriesOf(redis, [later]), [[['cache', undefined]]]);
     });
 
     it('reaches the workspaces a group covers by their IDs and by nothing else', async () => {
@@ -447,6 +589,16 @@ describe('a configuration applied to the sources of a caller', () => {
         assert.equal(await covers(whole, result('all-logs', { member: beta, named: 'unrestricted' })), true);
         assert.equal(await covers(whole, result('all-logs', { member: beta, named: ['anything'] })), true);
         assert.equal(await covers(whole, result('fixed-logs', { named: 'unrestricted' })), false);
+
+        // a rule covers what the entries it stands for would cover: a discovering source as a whole
+        const byRule = ruled({ types: ['loganalytics'], except: [] });
+        assert.equal(await covers(byRule, result('all-logs', { member: beta, named: 'unrestricted' })), true);
+        assert.equal(await covers(byRule, result('fixed-logs', { named: [ALPHA.workspaceId] })), true);
+        assert.equal(await covers(byRule, result('fixed-logs', { named: 'unrestricted' })), false);
+        assert.equal(await covers(byRule, result('orders', { named: [] })), false);
+        const leftOut = ruled({ except: ['all-logs'] });
+        assert.equal(await covers(leftOut, result('all-logs', { member: beta, named: [] })), false);
+        assert.equal(await covers(leftOut, result('orders', { named: [] })), true);
     });
 
     it('tells the page what can be chosen and what the stored configuration names that is gone', async () => {
@@ -470,6 +622,12 @@ describe('a configuration applied to the sources of a caller', () => {
         );
         assert.equal(logs?.truncated, false);
         assert.equal(none.sources[0]?.members, undefined);
+        // the types a rule can name are the ones the server knows, whatever sources it has now
+        assert.deepEqual(none.types, [...SOURCE_TYPES]);
+        assert.deepEqual(
+            none.sources.map((source) => source.labels),
+            [['shop', 'cache'], [], []]
+        );
 
         const stored = configured([
             { source: 'orders' },
@@ -572,6 +730,49 @@ describe('a configuration applied to the sources of a caller', () => {
         assert.equal(malformed.ok, false);
     });
 
+    it('says of a rule how many sources it takes now, and refuses a type it does not know', async () => {
+        const every = await validateConfiguration(registry, all, ruled({ except: [] }), noLimit);
+        assert.equal(
+            every.ok && every.summary,
+            '1 group, 4 sources; 1 group takes sources by a rule, 4 now and the ones added later'
+        );
+        const mixed = await validateConfiguration(
+            registry,
+            withoutFinance(),
+            {
+                version: 1,
+                groups: [
+                    { name: 'logs', entries: [{ source: 'gone' }], all: { types: ['loganalytics'] } },
+                    { name: 'data', entries: [], all: { exceptTypes: ['loganalytics'], except: ['orders'] } },
+                    { name: 'named', entries: [{ source: 'orders' }] },
+                ],
+            },
+            noLimit
+        );
+        assert.equal(
+            mixed.ok && mixed.summary,
+            '3 groups, 4 sources, 1 of them not found; 2 groups take sources by a rule, 2 now and the ones added later'
+        );
+        assert.deepEqual(mixed.ok && mixed.configuration.groups[1], {
+            name: 'data',
+            description: '',
+            entries: [],
+            all: { exceptTypes: ['loganalytics'], except: ['orders'] },
+        });
+
+        const unknown = await validateConfiguration(
+            registry,
+            all,
+            ruled({ exceptTypes: ['loganalytics', 'logs'], except: [] }),
+            noLimit
+        );
+        assert.equal(unknown.ok, false);
+        assert.match(
+            (!unknown.ok && unknown.problems[0]) || '',
+            /^groups\[0]\.all\.exceptTypes\[1]: 'logs' is no type of source; the types are postgres, /
+        );
+    });
+
     it('still lets a discovering source be chosen as a whole when its members cannot be listed', async () => {
         const failing = await startFakeAzure([]);
         failing.graphStatus = 403;
@@ -621,6 +822,7 @@ describe('a configuration applied to the sources of a caller', () => {
             name: `logs-${source}`,
             type: 'loganalytics',
             description: '',
+            labels: [],
             discovers: true,
             members: Array.from({ length: source === 0 ? 10 : 1000 }, (_, index) => member(source, index)),
             truncated: false,
@@ -629,6 +831,7 @@ describe('a configuration applied to the sources of a caller', () => {
         const stored = configured([{ source: 'logs-3', members: [named] }]);
         const options: ConfigurationOptions = {
             sources,
+            types: ['loganalytics'],
             stored: { state: 'readable', configuration: stored, missing: [] },
         };
         const sizeOf = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
@@ -652,7 +855,7 @@ describe('a configuration applied to the sources of a caller', () => {
         assert.deepEqual(cut.stored, options.stored);
 
         // what fits is not touched
-        const small: ConfigurationOptions = { sources: sources.slice(0, 5), stored: { state: 'none' } };
+        const small: ConfigurationOptions = { sources: sources.slice(0, 5), types: [], stored: { state: 'none' } };
         assert.equal(fitted(small), small);
         assert.match(
             optionsSummary(cut),

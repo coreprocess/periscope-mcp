@@ -102,6 +102,7 @@ describe('oracle source', () => {
             name: `ora_${user.toLowerCase()}`,
             description: undefined,
             roles: [],
+            labels: [],
             maxQueryDurationMs: 120_000,
             maxResultBytes: 1024 ** 3,
             connectString: `${host}/${SERVICE}`,

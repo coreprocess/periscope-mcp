@@ -33,7 +33,7 @@ The full design is in [docs/CONCEPT.md](docs/CONCEPT.md).
 | `export_result` | Writes the whole result as files, exactly as stored and with a manifest, or named original files of the source: to a Lighttable artifact by its upload link (`link`), or locally to a directory (`directory`). Long exports go on in the background |
 | `cancel_query` | Stops a running query, or the running exports of a result |
 
-A host that implements the MCP extension `io.github.coreprocess/configuration` can show Periscope's configuration page, on which a person forms **groups of sources**, and send the result with every request. Each group is then one tool (`<group>(source: "<source>", query: …)`) and no source is a tool of its own. Groups select among the sources a caller may use; they are no access control. See [docs/configuration-extension.md](docs/configuration-extension.md).
+A host that implements the MCP extension `io.github.coreprocess/configuration` can show Periscope's configuration page, on which a person forms **groups of sources**, by naming them or by a rule that also takes the sources added later, and send the result with every request. Each group is then one tool (`<group>(source: "<source>", query: …)`) and no source is a tool of its own. Groups select among the sources a caller may use; they are no access control. See [docs/configuration-extension.md](docs/configuration-extension.md).
 
 A typical session:
 

@@ -13,11 +13,32 @@ export interface GroupEntry {
     members?: 'all' | string[];
 }
 
+/**
+ * A rule by which a group takes sources without naming them: every source of the server that fits, with the ones
+ * that are added later. It says which sources to take (`types`, `labels`), or which not to (`exceptTypes`,
+ * `exceptLabels`), or neither for every source. A source that discovers its members is taken as a whole.
+ */
+export interface GroupRule {
+    /** Only sources of these types, and the ones `labels` takes. */
+    types?: string[];
+    /** Only sources that carry one of these labels, and the ones `types` takes. */
+    labels?: string[];
+    /** Not the sources of these types. Not together with `types` or `labels`. */
+    exceptTypes?: string[];
+    /** Not the sources that carry one of these labels. Not together with `types` or `labels`. */
+    exceptLabels?: string[];
+    /** The names of sources the rule leaves out. */
+    except: string[];
+}
+
 /** A group of sources. It becomes one tool, named as the group. */
 export interface SourceGroup {
     name: string;
     description: string;
+    /** The sources the group names. */
     entries: GroupEntry[];
+    /** The sources the group takes by a rule, beside the ones it names; an entry decides for its source. */
+    all?: GroupRule;
 }
 
 export interface Configuration {
@@ -36,6 +57,8 @@ export interface SourceOption {
     name: string;
     type: string;
     description: string;
+    /** The labels the server's settings give the source. */
+    labels: string[];
     discovers: boolean;
     members?: MemberOption[];
     /** Set when the source stands for more members than it lists. */
@@ -62,6 +85,8 @@ export type StoredConfiguration =
 /** The answer of `get_configuration_options`. */
 export interface ConfigurationOptions {
     sources: SourceOption[];
+    /** The types of source this server knows, for the rule of a group. */
+    types: string[];
     stored: StoredConfiguration;
 }
 

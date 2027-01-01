@@ -177,7 +177,13 @@ for (const name of wanted) {
             const add = (index: number, keys: Record<string, string>): void => {
                 for (const [key, value] of Object.entries(keys)) env[`PERISCOPE_SOURCE_${index}_${key}`] = value;
             };
-            add(0, { NAME: 'orders', TYPE: 'redis', HOST: 'localhost', DESCRIPTION: 'Orders of the shop' });
+            add(0, {
+                NAME: 'orders',
+                TYPE: 'redis',
+                HOST: 'localhost',
+                DESCRIPTION: 'Orders of the shop',
+                LABELS: 'shop',
+            });
             add(1, { NAME: 'fixed-logs', TYPE: 'loganalytics', WORKSPACE_ID: FIXED_WORKSPACE_ID, ENDPOINT: azure.url });
             add(2, {
                 NAME: 'all-logs',
@@ -498,6 +504,77 @@ for (const name of wanted) {
             await view.locator('#save').click();
             await view.locator('#saved', { hasText: '0 groups, 0 sources' }).waitFor();
             assert.deepEqual(host.stored, { version: 1, groups: [] });
+        });
+
+        it('lets a group take sources by a rule: of some types, but the ones it leaves out', async () => {
+            const ruledOf = (group: string): Promise<(string | null)[]> =>
+                view
+                    .locator(`#group-${group} [data-ruled]`)
+                    .evaluateAll((rows) => rows.map((row) => row.getAttribute('data-ruled')));
+            await addGroup('logs', 'Every log');
+            const logs = view.locator('#group-logs');
+            assert.equal(await logs.locator('[data-rule]').getAttribute('data-rule'), 'none');
+            await logs.getByRole('switch').click();
+            // without more said, the rule takes every source
+            assert.deepEqual(await ruledOf('logs'), ['orders', 'fixed-logs', 'all-logs']);
+            await logs.locator('[data-ruled="all-logs"]', { hasText: 'all members' }).waitFor();
+
+            await logs.getByRole('radio', { name: 'Only sources of these types or with these labels' }).click();
+            await logs.getByText('Choose at least one type or label.').waitFor();
+            assert.deepEqual(await ruledOf('logs'), []);
+            const choose = async (field: string, option: string): Promise<void> => {
+                await logs.locator(`[data-field="${field}"]`).click();
+                await view.getByRole(MEMBER, { name: option }).click();
+                await view.getByRole('heading', { name: 'Source groups' }).click();
+                await view.getByRole('listbox').waitFor({ state: 'hidden' });
+            };
+            await choose('rule-types', 'loganalytics');
+            assert.deepEqual(await ruledOf('logs'), ['fixed-logs', 'all-logs']);
+            // a label takes a source whatever its type
+            await choose('rule-labels', 'shop');
+            assert.deepEqual(await ruledOf('logs'), ['orders', 'fixed-logs', 'all-logs']);
+            await logs.locator('[data-ruled="orders"]', { hasText: 'redis, labelled shop, by the rule' }).waitFor();
+
+            // a single source is left out
+            await logs.locator('[data-ruled="fixed-logs"] [data-action="leave-out"]').click();
+            assert.deepEqual(await ruledOf('logs'), ['orders', 'all-logs']);
+            await logs.locator('[data-left-out="fixed-logs"]', { hasText: 'left out' }).waitFor();
+
+            await view.locator('#save').click();
+            const summary = '1 group, 2 sources; 1 group takes sources by a rule, 2 now and the ones added later';
+            await view.locator('#saved', { hasText: summary }).waitFor();
+            assert.deepEqual(host.stored, {
+                version: 1,
+                groups: [
+                    {
+                        name: 'logs',
+                        description: 'Every log',
+                        entries: [],
+                        all: { types: ['loganalytics'], labels: ['shop'], except: ['fixed-logs'] },
+                    },
+                ],
+            });
+            // the server offers through the group what the rule takes, and not what it leaves out
+            const kept: Carried = { value: host.stored };
+            assert.deepEqual(await periscope.rows('logs', { source: 'all-logs/alpha', query: 'AppTraces' }, kept), [
+                [ALPHA.workspaceId],
+            ]);
+            assert.equal((await periscope.call('logs', { source: 'fixed-logs' }, kept)).isError, true);
+
+            // opened again, the page shows the rule; what was left out can be taken again, and the rule can go
+            await open();
+            assert.equal(await view.locator('#group-logs [data-rule]').getAttribute('data-rule'), 'only');
+            assert.deepEqual(await ruledOf('logs'), ['orders', 'all-logs']);
+            await view.locator('#group-logs [data-left-out="fixed-logs"] [data-action="take-again"]').click();
+            assert.deepEqual(await ruledOf('logs'), ['orders', 'fixed-logs', 'all-logs']);
+            await view.locator('#group-logs').getByRole('switch').click();
+            assert.deepEqual(await ruledOf('logs'), []);
+            await view.locator('#save').click();
+            await view.locator('#saved', { hasText: '1 group, 0 sources' }).waitFor();
+            assert.deepEqual(host.stored, {
+                version: 1,
+                groups: [{ name: 'logs', description: 'Every log', entries: [] }],
+            });
         });
 
         it('ran without an error and loaded nothing but what the host served', () => {
