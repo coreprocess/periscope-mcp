@@ -50,8 +50,27 @@ interface KqlTable {
 }
 interface KqlResponse {
     tables?: KqlTable[];
-    error?: { code?: string; message?: string; innererror?: { code?: string; message?: string } };
+    /** What went wrong often stands in a detail or in an inner error of it, some levels down. */
+    error?: unknown;
 }
+
+const MAX_ERROR_LEVELS = 6;
+const MAX_ERROR_CHARS = 2000;
+
+/** The messages of an error of the query API and of everything inside it, the outermost first, none twice. */
+const messagesOf = (error: unknown, level = 0): string[] => {
+    if (typeof error !== 'object' || error === null || level >= MAX_ERROR_LEVELS) return [];
+    const { message, details, innererror }: Record<string, unknown> = { ...error };
+    return [
+        ...(typeof message === 'string' && message.trim() ? [message.trim()] : []),
+        ...(Array.isArray(details) ? details.flatMap((detail) => messagesOf(detail, level + 1)) : []),
+        ...messagesOf(innererror, level + 1),
+    ];
+};
+
+/** What the query API says went wrong, as one text: the general line first, the reason last. */
+export const errorTextOf = (error: unknown): string =>
+    [...new Set(messagesOf(error))].join(' ').slice(0, MAX_ERROR_CHARS);
 
 class ResultTooLargeError extends Error {}
 
@@ -304,7 +323,8 @@ export class LogAnalyticsAdapter implements SourceAdapter {
             redirect: 'error',
         });
         const body = (await response.json().catch(() => ({}))) as KqlResponse;
-        const message = [body.error?.message, body.error?.innererror?.message].filter(Boolean).join(': ');
+        const message = errorTextOf(body.error);
+        // a result over the limits of the service comes as a part of the rows with this error beside them
         if (/exceed|too large|limit/i.test(message) && /record|size|result/i.test(message)) {
             throw new ResultTooLargeError(message);
         }
@@ -332,7 +352,7 @@ export class LogAnalyticsAdapter implements SourceAdapter {
                 this.config.resourceId
                     ? 'Scoped to one Application Insights resource: classic table names work (requests, dependencies, traces, exceptions).'
                     : 'Workspace tables for Application Insights: AppRequests, AppDependencies, AppTraces, AppExceptions, AppEvents, AppMetrics.',
-                'A single query returns at most ~500k rows / ~100 MB. Row-level queries larger than that are split into time windows automatically; aggregate first otherwise.',
+                'A single query returns at most 500,000 rows and 64 MB. Row-level queries larger than that are split into time windows automatically; aggregate or project fewer columns otherwise.',
                 'Control commands (starting with ".") are not available.',
                 "A name that is also a KQL keyword (first, last, latest, earliest, time, sql, …) needs brackets wherever it is used: ['latest'].",
                 ...(this.config.allowCrossResource
@@ -441,7 +461,7 @@ export class LogAnalyticsAdapter implements SourceAdapter {
                 if (!splittable || depth >= MAX_SPLIT_DEPTH) {
                     throw new PeriscopeError(
                         'too_large',
-                        `${error.message}. The query cannot be split into time windows: it aggregates, sorts or limits, holds a query in parentheses, or its text holds the word of such an operator (summarize, top, join, take, …), be it in a string or a comment. Aggregate further or narrow the timespan`
+                        `${error.message.replace(/\.+$/, '')}. The query cannot be split into time windows: it aggregates, sorts or limits, holds a query in parentheses, or its text holds the word of such an operator (summarize, top, join, take, …), be it in a string or a comment. Aggregate further or narrow the timespan`
                     );
                 }
                 const { start, end } = resolveTimespan(window);
