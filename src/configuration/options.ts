@@ -1,8 +1,9 @@
-import type { SourceConfig } from '../config/sources.ts';
+import { SOURCE_TYPES, type SourceConfig } from '../config/sources.ts';
 import { summaryOf } from '../core/errors.ts';
 import type { SourceRegistry } from '../sources/registry.ts';
 import { MAX_SUMMARY_CHARS } from './extension.ts';
 import { discovers } from './groups.ts';
+import { takenByRule } from './rule.ts';
 import type { Configuration, ConfigurationOptions, MissingEntry, SourceOption } from './types.ts';
 import { parseConfiguration } from './value.ts';
 
@@ -44,6 +45,7 @@ const sourceOptions = async (
                 name: source.name,
                 type: source.type,
                 description: source.description ?? '',
+                labels: source.labels,
                 discovers: discovers(registry, source.name),
             };
             const discovery = registry.peek(source.name)?.members;
@@ -161,10 +163,12 @@ export const describeOptions = async (
     const parsed = absent ? undefined : parseConfiguration(stored);
     const named = parsed?.ok ? namedMembersOf(parsed.configuration) : new Map();
     const { sources, found } = await sourceOptions(registry, usable, named, signal);
-    if (!parsed) return { sources, stored: { state: 'none' } };
-    if (!parsed.ok) return { sources, stored: { state: 'unreadable', problems: parsed.problems } };
+    const types = [...SOURCE_TYPES];
+    if (!parsed) return { sources, types, stored: { state: 'none' } };
+    if (!parsed.ok) return { sources, types, stored: { state: 'unreadable', problems: parsed.problems } };
     return {
         sources,
+        types,
         stored: {
             state: 'readable',
             configuration: parsed.configuration,
@@ -179,8 +183,9 @@ export type ValidatedConfiguration =
 
 /**
  * Checks a configuration and returns it in the normal form with one line that says what it holds. What is wrong
- * in itself is a problem: the form, names, sizes, and an entry that takes a source for the other kind. What it
- * names and cannot be found is none: it is left out when the configuration is applied, and counted here.
+ * in itself is a problem: the form, names, sizes, an entry that takes a source for the other kind, and a rule that
+ * names a type the server does not know. What it names and cannot be found is none: it is left out when the
+ * configuration is applied, and counted here.
  */
 export const validateConfiguration = async (
     registry: SourceRegistry,
@@ -192,7 +197,15 @@ export const validateConfiguration = async (
     if (!parsed.ok) return parsed;
     const { configuration } = parsed;
     const problems: string[] = [];
+    const known: readonly string[] = SOURCE_TYPES;
     for (const [groupIndex, group] of configuration.groups.entries()) {
+        for (const key of ['types', 'exceptTypes'] as const) {
+            for (const [typeIndex, type] of (group.all?.[key] ?? []).entries()) {
+                if (known.includes(type)) continue;
+                const where = `groups[${groupIndex}].all.${key}[${typeIndex}]`;
+                problems.push(`${where}: '${type}' is no type of source; the types are ${known.join(', ')}`);
+            }
+        }
         for (const [entryIndex, entry] of group.entries.entries()) {
             if (!usable.some((source) => source.name === entry.source)) continue;
             const where = `groups[${groupIndex}].entries[${entryIndex}]`;
@@ -208,7 +221,9 @@ export const validateConfiguration = async (
     }
     if (problems.length > 0) return { ok: false, problems };
     const chosen = configuration.groups.flatMap((group) => group.entries);
-    const sources = chosen.reduce((sum, entry) => sum + (Array.isArray(entry.members) ? entry.members.length : 1), 0);
+    const named = chosen.reduce((sum, entry) => sum + (Array.isArray(entry.members) ? entry.members.length : 1), 0);
+    const ruled = configuration.groups.filter((group) => group.all !== undefined);
+    const byRule = ruled.reduce((sum, group) => sum + takenByRule(group, usable).length, 0);
     const options = await sourceOptions(registry, usable, namedMembersOf(configuration), signal);
     const missing = missingIn(configuration, options.sources, options.found).length;
     // a person who picks single members has to know that the page did not show them all
@@ -216,8 +231,12 @@ export const validateConfiguration = async (
         .filter((source) => source.truncated && chosen.some((entry) => entry.source === source.name))
         .map((source) => `'${source.name}'`);
     const summary =
-        `${counted(configuration.groups.length, 'group')}, ${counted(sources, 'source')}` +
+        `${counted(configuration.groups.length, 'group')}, ${counted(named + byRule, 'source')}` +
         (missing > 0 ? `, ${missing} of them not found` : '') +
+        (ruled.length > 0
+            ? `; ${counted(ruled.length, 'group')} ${ruled.length === 1 ? 'takes' : 'take'} sources by a rule, ` +
+              `${byRule} now and the ones added later`
+            : '') +
         (cutOff.length > 0 ? `; ${cutOff.join(', ')} has more members than its list shows` : '');
     return { ok: true, configuration, summary: summary.slice(0, MAX_SUMMARY_CHARS) };
 };

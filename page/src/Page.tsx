@@ -127,9 +127,10 @@ export function Page() {
                 <div className={styles.intro}>
                     <Subtitle1 as="h1">Source groups</Subtitle1>
                     <Text>
-                        Each group becomes one tool, named as the group. It offers the sources you put into it. A source
-                        that finds its members itself joins a group as a whole, with the members it finds later, or with
-                        single members.
+                        Each group becomes one tool, named as the group. It offers the sources you put into it, and the
+                        ones it takes by a rule: every source of the server, or of some types, with the ones that are
+                        added later. A source that finds its members itself joins a group as a whole, with the members
+                        it finds later, or with single members.
                     </Text>
                     <Caption1>
                         Groups choose among the sources this connection may use. They are no access control: what a

@@ -122,6 +122,7 @@ Keys for every source:
 |---|---|
 | `DESCRIPTION` | Starts the description of the source's tool; describe what the data is |
 | `ROLES` | App roles, comma-separated: only callers who hold one of them see and use the source. Default: none, every caller may (see *Access per source* below) |
+| `LABELS` | Labels, comma-separated, each `[a-z0-9_-]{1,64}`, at most 20: what the source is, whatever its type (for example `logs`). A source group can take or leave out sources by them (see *Source groups* below). They grant nothing, and no agent sees them. Default: none |
 | `MAX_QUERY_DURATION` | ISO 8601 duration, overrides the global default. For sources queried over HTTP (`loganalytics`, `resourcegraph`, `kim`, `rest`) it is also how long Periscope waits for an answer; Log Analytics itself ends a query after ten minutes |
 | `MAX_RESULT_BYTES` | Overrides the global default |
 
@@ -169,6 +170,11 @@ describes the configuration, the tools and the page.
 - `PERISCOPE_CONFIGURATION=required` makes Periscope offer nothing to a request without a configuration. Set it
   where the server is used only through a host that configures; a request that lost its configuration then does not
   fall back to every source.
+- A group can take sources by a rule instead of naming them: every source, the ones of some types or with some
+  labels (`LABELS`), or all but those, without the ones it leaves out. A source that is added to the server then
+  shows in every group whose rule fits, for the callers whose roles allow it, without anybody storing the
+  configuration again. Give a source a label where its type does not say what it is: a `rest` source that reads
+  logs gets `LABELS=logs`, and the group of the logs takes the label beside its types.
 - Nothing is stored in Periscope, and without a configuration (and without `required`) nothing changes.
 
 ### `postgres`
@@ -559,6 +565,8 @@ Any HTTP API. The query is one HTTP request; the response body becomes the docum
 
 The script is trusted configuration: its own `fetch` calls, such as a sign-in, are not checked against `ALLOW`. Every request that carries the agent's query is.
 
+**Errors.** A response with an error status ends the query with `HTTP <status>` and the first 300 characters of its body. Where the API says how long to wait or what is left of a quota, the message names that too: the headers `Retry-After`, `RateLimit…`, `X-RateLimit-…` and `X-Ms-RateLimit-…`, at most ten of them. Periscope does not wait and send the request again; the agent decides. With a `transform`, the script gets every response, errors included, and decides what becomes of it.
+
 **Signing in as Periscope's identity (`AUTH=azure`).** For APIs that expect an Entra token of the caller: an API behind an app registration that checks an app role, the Dataverse Web API of a CRM, Microsoft Graph, Azure AI Search, Resource Manager.
 
 ```bash
@@ -685,7 +693,7 @@ cannot be brought up to date, since these algorithms no longer protect against a
 | `mssql` | object for `@name` | `explain` (estimated plan, `SET SHOWPLAN_TEXT`) |
 | `mysql` | array for `?` | `explain` (the server's `EXPLAIN` of the statement) |
 | `cosmos` | `{ "@name": value }` or `[{ name, value }]` | `database`, `container` (required), `partitionKey` |
-| `blob` | not used | `container`, `tagFilter`, `include` (`metadata`, `tags`, `versions`, `snapshots`) |
+| `blob` | not used | `container`, `tagFilter`, `include` (`metadata`, `tags`, `versions`, `snapshots`), `limit` |
 | `loganalytics` | not used | `timespan` (ISO 8601 duration or `start/end` interval) |
 | `resourcegraph` | not used | none |
 | `redis` | not used | `values` (with `SCAN`: fetch type, TTL and value of every key) |

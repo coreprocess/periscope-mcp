@@ -1,10 +1,12 @@
 import { z } from 'zod';
 import { GROUP_NAME_PATTERN, MAX_DESCRIPTION_CHARS, MAX_GROUPS } from '../../src/configuration/limits.ts';
+import { takenByRule } from '../../src/configuration/rule.ts';
 import type {
     AcceptedConfiguration,
     Configuration,
     ConfigurationOptions,
     GroupEntry,
+    GroupRule,
     SourceGroup,
     SourceOption,
 } from '../../src/configuration/types.ts';
@@ -18,9 +20,23 @@ const entrySchema = z.object({
     source: z.string(),
     members: z.union([z.literal('all'), z.array(z.string())]).optional(),
 });
+const ruleSchema = z.object({
+    types: z.array(z.string()).optional(),
+    labels: z.array(z.string()).optional(),
+    exceptTypes: z.array(z.string()).optional(),
+    exceptLabels: z.array(z.string()).optional(),
+    except: z.array(z.string()),
+});
 const configurationSchema = z.object({
     version: z.literal(1),
-    groups: z.array(z.object({ name: z.string(), description: z.string(), entries: z.array(entrySchema) })),
+    groups: z.array(
+        z.object({
+            name: z.string(),
+            description: z.string(),
+            entries: z.array(entrySchema),
+            all: ruleSchema.optional(),
+        })
+    ),
 });
 const optionsSchema = z.object({
     sources: z.array(
@@ -28,12 +44,14 @@ const optionsSchema = z.object({
             name: z.string(),
             type: z.string(),
             description: z.string(),
+            labels: z.array(z.string()),
             discovers: z.boolean(),
             members: z.array(z.object({ id: z.string(), name: z.string(), description: z.string() })).optional(),
             truncated: z.boolean().optional(),
             error: z.string().optional(),
         })
     ),
+    types: z.array(z.string()),
     stored: z.discriminatedUnion('state', [
         z.object({ state: z.literal('none') }),
         z.object({
@@ -127,6 +145,74 @@ export const removeEntry = (groups: SourceGroup[], name: string, source: string,
         }),
     }));
 
+/** What a rule says: to take every source, only the ones of some types or labels, or all but those. */
+export type RuleKind = 'every' | 'only' | 'but';
+
+export const ruleKindOf = (rule: GroupRule): RuleKind => {
+    if (rule.types || rule.labels) return 'only';
+    return rule.exceptTypes || rule.exceptLabels ? 'but' : 'every';
+};
+
+/** The types and the labels a rule names, whichever way it reads them. */
+export interface RuleChoice {
+    types: string[];
+    labels: string[];
+}
+
+export const ruleChoiceOf = (rule: GroupRule): RuleChoice => ({
+    types: rule.types ?? rule.exceptTypes ?? [],
+    labels: rule.labels ?? rule.exceptLabels ?? [],
+});
+
+/**
+ * A rule that reads its types and labels another way, or names other ones; what it leaves out stays. A list that
+ * is empty is left out. With nothing chosen the types stay, empty, so that the rule keeps its kind while a person
+ * chooses; the server takes no such rule.
+ */
+export const ruleWith = (rule: GroupRule, kind: RuleKind, { types, labels }: RuleChoice): GroupRule => {
+    const { except } = rule;
+    if (kind === 'every') return { except };
+    const typed = types.length > 0 || labels.length === 0;
+    if (kind === 'only') return { ...(typed ? { types } : {}), ...(labels.length > 0 ? { labels } : {}), except };
+    return { ...(typed ? { exceptTypes: types } : {}), ...(labels.length > 0 ? { exceptLabels: labels } : {}), except };
+};
+
+/** Why a rule cannot be saved as it is, or nothing if it can. */
+export const ruleProblem = (rule: GroupRule, withLabels: boolean): string | undefined => {
+    const { types, labels } = ruleChoiceOf(rule);
+    if (ruleKindOf(rule) === 'every' || types.length + labels.length > 0) return undefined;
+    return withLabels ? 'Choose at least one type or label.' : 'Choose at least one type.';
+};
+
+/** The labels a rule can name: the ones the sources carry and the ones it names already. */
+export const labelsFor = (rule: GroupRule, options: ConfigurationOptions): string[] =>
+    [...new Set([...options.sources.flatMap((source) => source.labels), ...ruleChoiceOf(rule).labels])].sort();
+
+/** Gives a group a rule, or takes its rule away. */
+export const setRule = (groups: SourceGroup[], name: string, rule: GroupRule | undefined): SourceGroup[] =>
+    replaceGroup(groups, name, ({ all: _, ...group }) => (rule ? { ...group, all: rule } : group));
+
+/** What a group shows of its rule: the sources it takes now, and the ones it leaves out. */
+export interface RuleRows {
+    taken: { source: string; detail: string }[];
+    /** A source the rule leaves out; `missing` when there is no such source (any more). */
+    leftOut: { source: string; missing: boolean }[];
+}
+
+export const ruleRowsOf = (group: SourceGroup, options: ConfigurationOptions): RuleRows => ({
+    taken: takenByRule(group, options.sources).map((source) => ({
+        source: source.name,
+        detail:
+            source.type +
+            (source.labels.length > 0 ? `, labelled ${source.labels.join(', ')}` : '') +
+            (source.discovers ? ', all members, also those it finds later' : ''),
+    })),
+    leftOut: (group.all?.except ?? []).map((name) => ({
+        source: name,
+        missing: !options.sources.some((source) => source.name === name),
+    })),
+});
+
 /** What a group shows of its entries: one row for each source, and one for each single member. */
 export interface EntryRow {
     key: string;
@@ -170,12 +256,18 @@ export interface Addable {
     members: NonNullable<SourceOption['members']>;
 }
 
-/** The sources a group can still take: fixed ones it does not hold, discovering ones it does not hold as a whole. */
-export const addableTo = (group: SourceGroup, options: ConfigurationOptions): Addable[] =>
-    options.sources.flatMap((source): Addable[] => {
+/**
+ * The sources a group can still take by their names: fixed ones it does not hold, by an entry or by its rule, and
+ * discovering ones it does not name as a whole. A discovering source the rule takes can still be named, so that
+ * the group holds single members of it instead.
+ */
+export const addableTo = (group: SourceGroup, options: ConfigurationOptions): Addable[] => {
+    const ruled = takenByRule(group, options.sources);
+    return options.sources.flatMap((source): Addable[] => {
         const present = group.entries.find((entry) => entry.source === source.name);
-        if (!source.discovers) return present ? [] : [{ source, members: [] }];
+        if (!source.discovers) return present || ruled.includes(source) ? [] : [{ source, members: [] }];
         if (present?.members === 'all') return [];
         const held = Array.isArray(present?.members) ? present.members : [];
         return [{ source, members: (source.members ?? []).filter((member) => !held.includes(member.id)) }];
     });
+};

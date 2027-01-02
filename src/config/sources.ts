@@ -51,6 +51,18 @@ const roles = list.refine(
     'must be app role values, separated by commas'
 );
 
+/** What a label of a source looks like; the rule of a source group names labels (`configuration/value.ts`). */
+export const LABEL_PATTERN = /^[a-z0-9_-]{1,64}$/;
+const MAX_LABELS = 20;
+
+/** Free marks that say what a source is, for the rules of source groups. */
+const labels = list
+    .refine(
+        (values) => values.length <= MAX_LABELS && values.every((value) => LABEL_PATTERN.test(value)),
+        `must be at most ${MAX_LABELS} labels that match [a-z0-9_-]{1,64}, separated by commas`
+    )
+    .transform((values) => [...new Set(values)]);
+
 /** The tools for results. A source is a tool of its own name, so none may be named like one of them. */
 export const RESULT_TOOLS = {
     get: 'get_result',
@@ -76,6 +88,7 @@ const common = {
         .refine((name) => !CONFIGURATION_TOOL_NAMES.includes(name), 'is the name of a tool for configuring'),
     DESCRIPTION: z.string().optional(),
     ROLES: roles.optional(),
+    LABELS: labels.optional(),
     MAX_QUERY_DURATION: duration.optional(),
     MAX_RESULT_BYTES: positiveInt.optional(),
 };
@@ -272,6 +285,8 @@ interface CommonSourceConfig {
     description: string | undefined;
     /** App roles of which a caller needs one to see and use the source; empty: every caller may (concept §7.3). */
     roles: string[];
+    /** What the source is, in the words of whoever set it up; a source group can take sources by them. */
+    labels: string[];
     maxQueryDurationMs: number;
     maxResultBytes: number;
 }
@@ -450,6 +465,7 @@ const commonFields = (index: number, raw: Raw<SourceType>, defaults: SourceDefau
     name: raw.NAME,
     description: raw.DESCRIPTION,
     roles: raw.ROLES ?? [],
+    labels: raw.LABELS ?? [],
     maxQueryDurationMs: raw.MAX_QUERY_DURATION ?? defaults.maxQueryDurationMs,
     maxResultBytes: raw.MAX_RESULT_BYTES ?? defaults.maxResultBytes,
 });

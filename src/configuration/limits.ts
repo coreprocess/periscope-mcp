@@ -10,3 +10,7 @@ export const MAX_ENTRIES_PER_GROUP = 200;
 export const MAX_MEMBERS_PER_ENTRY = 1000;
 export const MAX_DESCRIPTION_CHARS = 500;
 export const MAX_MEMBER_ID_CHARS = 1024;
+/** How many types and how many labels the rule of a group names, and how many sources it leaves out. */
+export const MAX_TYPES_PER_RULE = 50;
+export const MAX_LABELS_PER_RULE = 50;
+export const MAX_EXCEPTIONS_PER_RULE = 200;

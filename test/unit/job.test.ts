@@ -39,6 +39,7 @@ class FakeAdapter implements SourceAdapter {
             name: 'fake',
             description: undefined,
             roles: [],
+            labels: [],
             maxQueryDurationMs: 60_000,
             maxResultBytes: 1024 ** 3,
             ...overrides,

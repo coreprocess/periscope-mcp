@@ -342,6 +342,7 @@ export class Job {
 
     #documentExtras(stream: DocumentStream): void {
         if (stream.mayContainDuplicates?.()) this.manifest.mayContainDuplicates = true;
+        if (stream.limitReached?.()) this.manifest.limitReached = true;
         const totals = stream.blobTotals?.();
         if (totals) {
             this.manifest.blobCount = totals.count;

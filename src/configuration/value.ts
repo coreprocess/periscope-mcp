@@ -1,13 +1,16 @@
 import { z } from 'zod';
-import { RESERVED_TOOL_NAMES } from '../config/sources.ts';
+import { LABEL_PATTERN, RESERVED_TOOL_NAMES } from '../config/sources.ts';
 import { MAX_CONFIGURATION_BYTES } from './extension.ts';
 import {
     GROUP_NAME_PATTERN,
     MAX_DESCRIPTION_CHARS,
     MAX_ENTRIES_PER_GROUP,
+    MAX_EXCEPTIONS_PER_RULE,
     MAX_GROUPS,
+    MAX_LABELS_PER_RULE,
     MAX_MEMBER_ID_CHARS,
     MAX_MEMBERS_PER_ENTRY,
+    MAX_TYPES_PER_RULE,
 } from './limits.ts';
 import type { Configuration } from './types.ts';
 
@@ -68,10 +71,41 @@ const members = z.unknown().transform((value, context): 'all' | string[] => {
     return z.NEVER;
 });
 
+const sourceName = z.string().regex(GROUP_NAME_PATTERN, 'must be the name of a source');
+
 const entry = z.strictObject({
-    source: z.string().regex(GROUP_NAME_PATTERN, 'must be the name of a source'),
+    source: sourceName,
     members: members.optional(),
 });
+
+/** Whether the server knows a type is decided when a configuration is checked; here it only has to read like one. */
+const sourceTypes = z
+    .array(z.string().regex(/^[a-z0-9]{1,32}$/, 'must be a type of source'))
+    .min(1, 'names no type; leave it out')
+    .max(MAX_TYPES_PER_RULE)
+    .transform(unique);
+
+/** Labels are free: one that no source carries takes nothing and leaves nothing out. */
+const sourceLabels = z
+    .array(z.string().regex(LABEL_PATTERN, 'must be a label: [a-z0-9_-]{1,64}'))
+    .min(1, 'names no label; leave it out')
+    .max(MAX_LABELS_PER_RULE)
+    .transform(unique);
+
+const rule = z
+    .strictObject({
+        types: sourceTypes.optional(),
+        labels: sourceLabels.optional(),
+        exceptTypes: sourceTypes.optional(),
+        exceptLabels: sourceLabels.optional(),
+        except: z.array(sourceName).max(MAX_EXCEPTIONS_PER_RULE).transform(unique).default([]),
+    })
+    .refine(
+        ({ types, labels, exceptTypes, exceptLabels }) =>
+            (types === undefined && labels === undefined) || (exceptTypes === undefined && exceptLabels === undefined),
+        'says both which sources to take (types, labels) and which not to (exceptTypes, exceptLabels); ' +
+            'give one of the two, or neither for every source'
+    );
 
 const group = z.strictObject({
     name: z
@@ -95,6 +129,7 @@ const group = z.strictObject({
                 seen.add(source);
             }
         }),
+    all: rule.optional(),
 });
 
 const configuration = z.strictObject({
